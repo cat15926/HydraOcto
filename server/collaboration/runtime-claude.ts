@@ -1,3 +1,4 @@
+import type { StopReason } from '../../shared/execution-diagnostics.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { anthropicContent } from './runtime-images.js';
@@ -169,6 +170,15 @@ async function invokeClaudeProcess(request: RuntimeRequest, command: string, pro
   let partialText = '';
   let officialInputSent = false;
   let failed: Error | undefined;
+  const stopForMismatch = (reason: StopReason, message: string) => {
+    failed = new Error(message);
+    try {
+      request.onEvent({kind:'diagnostic', detail:{observation:'runtime_stop_requested', reason}});
+    } finally {
+      control?.close();
+      proc.kill('SIGTERM');
+    }
+  };
   const nativeTools = new NativeToolEvidence(project ? guestProject : request.cwd, request.onEvent);
   proc.onFailure = (error, reason) => { if (reason !== 'closed') failed ??= error; };
   proc.onMessage = message => {
@@ -214,31 +224,30 @@ async function invokeClaudeProcess(request: RuntimeRequest, command: string, pro
       }
     }
     if (control && !officialInputSent && (message.type === 'assistant' || message.type === 'result' || message.type === 'system' && message.subtype === 'init')) {
-      failed = new Error('Claude 在项目身份核对完成前返回了会话数据。'); control.close(); proc.kill('SIGTERM'); return;
+      stopForMismatch('project_identity', 'Claude 在项目身份核对完成前返回了会话数据。'); return;
     }
     if (message.type === 'system' && message.subtype === 'init') {
-      if (message.session_id !== requestedSessionId) { failed = new Error('Claude native session identity mismatch.'); proc.kill('SIGTERM'); return; }
+      if (message.session_id !== requestedSessionId) { stopForMismatch('session_identity', 'Claude native session identity mismatch.'); return; }
       nativeSessionId = message.session_id;
       if (confirmFiles && (message.permissionMode !== 'default' || !Array.isArray(message.tools) || !message.tools.includes('Write') || message.tools.some((tool:string) => ![...nativeToolsAllowed,...platformTools].includes(tool)))) {
-        failed = new Error('Claude Code 未确认本轮文件审批策略。'); proc.kill('SIGTERM'); return;
+        stopForMismatch('tool_scope', 'Claude Code 未确认本轮文件审批策略。'); return;
       }
       if (control) {
         if ((message.apiKeySource != null && message.apiKeySource !== 'none') || !Array.isArray(message.tools) ||
             !message.tools.includes('mcp__platform__project_command') || message.tools.some((tool:string) => !platformTools.includes(tool))) {
-          failed = new Error('Claude 原生会话的账户或宿主工具范围发生变化。'); control.close(); proc.kill('SIGTERM'); return;
+          stopForMismatch('project_scope', 'Claude 原生会话的账户或宿主工具范围发生变化。'); return;
         }
         control.enableTools();
       }
-      if (api && message.model !== api.model) { failed = new Error('Claude CLI did not confirm the selected account model.'); proc.kill('SIGTERM'); return; }
-      if (api && /oauth|claude[._ ]?ai|subscription/i.test(String(message.apiKeySource ?? ''))) { failed = new Error('Claude CLI reported a conflicting authentication source.'); proc.kill('SIGTERM'); return; }
+      if (api && message.model !== api.model) { stopForMismatch('account_model', 'Claude CLI did not confirm the selected account model.'); return; }
+      if (api && /oauth|claude[._ ]?ai|subscription/i.test(String(message.apiKeySource ?? ''))) { stopForMismatch('account_auth', 'Claude CLI reported a conflicting authentication source.'); return; }
       if (personal || request.projectReview && (api || request.projectReview.mode === 'project')) {
         const granted = platformTools.slice().sort();
         if (!Array.isArray(message.tools) || granted.length === 0 ||
             JSON.stringify(message.tools.slice().sort()) !== JSON.stringify(granted)) {
-          failed = new Error(personal ? 'Claude 未确认本轮仅启用个人记录工具。' : request.projectReview?.mode === 'project'
+          stopForMismatch('tool_scope', personal ? 'Claude 未确认本轮仅启用个人记录工具。' : request.projectReview?.mode === 'project'
             ? 'Claude Code 未确认本轮只启用授权的项目查阅和测试工具，评审已停止。'
             : 'Claude Code 未确认本轮只启用指定文件读取工具，评审已停止。');
-          proc.kill('SIGTERM');
           return;
         }
         request.onEvent({kind:'diagnostic', detail:{observation:request.roomRuleTurn?.kind === 'player' ? 'game_player_tools' : request.memberContextMode === 'writing' ? 'member_expression_tools' : personal ? 'private_member_tools' : 'project_review_tools', evidence:'system.init', nativeSessionId, tools:granted}});
@@ -260,7 +269,7 @@ async function invokeClaudeProcess(request: RuntimeRequest, command: string, pro
     }
     if (!official && nativeSessionId && !terminal && !failed && !request.signal.aborted) nativeTools.claude(nativeSessionId, message, confirmFiles && verifiedInput ? inputUuid : undefined);
     if (message.type === 'assistant' || message.type === 'result') {
-      if (!nativeSessionId || message.session_id !== nativeSessionId) { failed = new Error('Claude response session mismatch.'); proc.kill('SIGTERM'); return; }
+      if (!nativeSessionId || message.session_id !== nativeSessionId) { stopForMismatch('session_identity', 'Claude response session mismatch.'); return; }
       if (!accepted && message.type === 'assistant') { accepted = true; request.onEvent({ kind: 'accepted', detail: { nativeSessionId, evidence: 'assistant message', nativeMessageId: message.message?.id } }); }
       if (message.type === 'assistant') {
         if (confirmFiles && verifiedInput && !terminal && message.parent_tool_use_id === null) {

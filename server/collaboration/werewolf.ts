@@ -1,3 +1,4 @@
+import { isStopReason } from '../../shared/execution-diagnostics.js';
 import { randomInt, randomUUID } from 'node:crypto';
 import { AppError, canonical } from '../store.js';
 import type { RoomCollectionAuthorization } from './room-rules.js';
@@ -123,6 +124,8 @@ export function gameTools(kind:RoomRuleTurn['kind']) {
 // tool arguments can contain a private role, even when the member promises to hide it.
 export function playerEvidence(event:RuntimeEvent):RuntimeEvent|undefined {
  const d=event.detail;
+ if(event.kind==='diagnostic' && d.observation==='runtime_stop_requested' && isStopReason(d.reason))
+  return {kind:'diagnostic', detail:{observation:'runtime_stop_requested',reason:d.reason}};
  if(event.kind==='diagnostic'&&d.observation==='game_player_tools')return {kind:'diagnostic',detail:{observation:'game_player_tools',tools:['mcp__platform__game_act','mcp__platform__game_read']}};
  if(!['prepared','exposed','session','accepted','not_accepted','process_exit','transport_settled','usage'].includes(event.kind))return;
  const safe:Record<string,unknown>={};

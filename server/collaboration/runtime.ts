@@ -105,6 +105,11 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
         if (event.kind === 'diagnostic' && event.detail.observation === 'native_terminal') nativeTerminal = true;
         input.onEvent(event);
       } };
+      const recordStop = () => input.onEvent({kind:'diagnostic', detail:{
+        observation:'runtime_stop_requested',
+        reason:timeout.aborted && timeout.reason === request.signal.reason ? 'execution_deadline' : 'stop_requested',
+      }});
+      request.signal.addEventListener('abort',recordStop,{once:true});
       try {
       const api = request.member.carrier.endsWith('-api');
       if (request.roomRuleTurn?.kind === 'player' || request.memberContextMode === 'private' || request.memberContextMode === 'writing') {
@@ -208,6 +213,8 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
           if (!nativeHostStarted) input.onEvent({ kind: 'transport_settled', detail: { scope: 'preflight', confirmed: true, reason: 'not sent; no execution host started' } });
         }
         throw error;
+      } finally {
+        request.signal.removeEventListener('abort',recordStop);
       }
     },
     async probe() {

@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { createCollaborationRuntime } from '../server/collaboration/runtime.js';
+import { playerEvidence } from '../server/collaboration/werewolf.js';
 import { invokeClaude } from '../server/collaboration/runtime-claude.js';
 import { cliEnv, executeTool, runtimeTools } from '../server/collaboration/runtime-common.js';
 import { isManagedProbeArgv, managedProbeArgv } from '../server/collaboration/native-command-approval.js';
@@ -86,9 +87,19 @@ test('Claude API project reviewers must confirm the single file-reading tool bef
       assert.ok(events.some(e => e.detail.observation === 'project_review_tools' && e.detail.nativeSessionId));
     } else {
       await assert.rejects(review,/指定文件读取工具/);
+      assert.deepEqual(events.filter(e => e.detail.observation === 'runtime_stop_requested').map(e => e.detail),
+        [{observation:'runtime_stop_requested', reason:'tool_scope'}]);
       assert.ok(!events.some(e => e.kind === 'accepted' || e.detail.observation === 'native_terminal'));
     }
   }
+});
+
+test('restricted stop evidence retains the recorded category only and rejects unrecognised reasons', () => {
+  const stop:RuntimeEvent = {kind:'diagnostic',detail:{observation:'runtime_stop_requested',reason:'tool_scope',tools:['sensitive-tool'],stderr:'private diagnostic'}};
+  assert.deepEqual(playerEvidence(stop), {kind:'diagnostic', detail:{observation:'runtime_stop_requested',reason:'tool_scope'}});
+  assert.equal(playerEvidence({...stop, detail:{...stop.detail,reason:'private diagnostic'}}),undefined);
+  assert.deepEqual(playerEvidence({kind:'process_exit',detail:{code:143,confirmed:true}}),
+    {kind:'process_exit',detail:{code:143,confirmed:true}});
 });
 
 test('personal reading and approved public writing run in separate disposable Claude homes with exact native tool evidence', async t => {
@@ -258,6 +269,7 @@ test('Codex cancellation after accepted receipt waits for real close and does no
     input.onEvent = event => { events.push(event); if (event.kind === 'accepted') controller.abort(); };
     await assert.rejects(createCollaborationRuntime({ codexPath, timeoutMs: 3000 }).invoke(input));
     assert.ok(events.some(e => e.kind === 'accepted'));
+    assert.equal(events.filter(e => e.detail.observation === 'runtime_stop_requested' && e.detail.reason === 'stop_requested').length, 1);
     assert.equal(events.at(-1)?.kind, 'process_exit');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

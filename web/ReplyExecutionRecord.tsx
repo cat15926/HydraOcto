@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { CollaborationInvocation, ConversationDetail } from '../shared/collaboration';
+import { isStopReason, stopReasons } from '../shared/execution-diagnostics';
 import { RuntimeIdentity } from './RuntimeIdentity';
 import { WorkspaceIcon } from './WorkspaceIcon';
 
@@ -38,7 +39,18 @@ export function ReplyExecutionRecord({ run, detail, onClose, onAudit }: RecordPr
     not_accepted: '运行时未接受输入', session: '收到会话回执', process_exit: '收到进程退出记录',
     session_replaced: '已更换原生会话', transport_settled: '请求传输已结束',
   };
-  const events = detail.evidence.filter(e => e.invocationId === run.id && milestones[e.kind]);
+  const events = detail.evidence.filter(e => e.invocationId === run.id);
+  const hasStopRecord = events.some(e => e.kind === 'diagnostic' && e.detail.observation === 'runtime_stop_requested' && isStopReason(e.detail.reason));
+  const timeline = events.flatMap(e => {
+    let label = milestones[e.kind];
+    if (e.kind === 'diagnostic' && e.detail.observation === 'runtime_stop_requested' && isStopReason(e.detail.reason)) {
+      label = '请求停止 · ' + stopReasons[e.detail.reason];
+    } else if (e.kind === 'process_exit' && typeof e.detail.code === 'number') {
+      label = '进程退出 · 退出码 ' + e.detail.code;
+      if (!hasStopRecord && e.detail.code === 143) label += ' · 终止原因未知';
+    }
+    return label ? [{id:e.id, createdAt:e.createdAt, label}] : [];
+  });
   return <dialog ref={ref} aria-labelledby="reply-record-title" className="cc-record-dialog"
     onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={event => {
@@ -51,7 +63,7 @@ export function ReplyExecutionRecord({ run, detail, onClose, onAudit }: RecordPr
     <RuntimeIdentity detail={detail} run={run} />
     {(run.error || run.blockedReason) && <p className="cc-execution-error">{run.blockedReason || run.error}</p>}
     <h3>执行过程</h3>
-    {events.length ? <ol>{events.map(e => <li key={e.id}><time>{new Date(e.createdAt).toLocaleTimeString('zh-CN')}</time>{milestones[e.kind]}</li>)}</ol> : <p className="cc-note">尚无执行过程回执。</p>}
+    {timeline.length ? <ol>{timeline.map(e => <li key={e.id}><time>{new Date(e.createdAt).toLocaleTimeString('zh-CN')}</time>{e.label}</li>)}</ol> : <p className="cc-note">尚无执行过程回执。</p>}
     <button type="button" onClick={onAudit}>在工作台查看完整记录</button>
   </dialog>;
 }
