@@ -142,12 +142,12 @@ export class MemoryService {
     if (memberId && !cid) throw new AppError(400, '成员视角需要准确会话。');
     const conversations = cid ? [this.store.visibility.assertConversation(cid, memberId)] : this.store.list().filter(c => !c.deletedAt);
     const hits: SearchHit[] = []; let scanned = 0, truncated = false;
-    const add = (kind: SearchHit['kind'], conversationId: string, id: string, title: string, content: string) => {
+    const add = (kind: SearchHit['kind'], conversationId: string, id: string, title: string, content: string, originMessageId?: string) => {
       if (!kinds.includes(kind)) return; scanned++;
       if (scanned > 10000) { truncated = true; return; }
       const index = (title + '\n' + content).toLocaleLowerCase().indexOf(query); if (index < 0) return;
       if (hits.length >= 50) { truncated = true; return; }
-      const all = title + '\n' + content; hits.push({ kind, conversationId, id, title, excerpt: all.slice(Math.max(0, index - 80), index + query.length + 180) });
+      const all = title + '\n' + content; hits.push({ kind, conversationId, id, title, ...(originMessageId && { originMessageId }), excerpt: all.slice(Math.max(0, index - 80), index + query.length + 180) });
     };
     try {
       for (const c of conversations) {
@@ -160,6 +160,26 @@ export class MemoryService {
           for (const a of m.attachmentIds ?? []) if (!usedAttachments.has(a)) { usedAttachments.add(a); if (this.store.workbench.attachment(a).mediaType !== 'text/plain') continue; const material = this.store.workbench.attachmentContent(a); add('docs', c.id, a, material.attachment.name, material.content); }
           // Sessions means authorized platform response material, never native transcript or frozen private audit.
           if (m.responseId) add('sessions', c.id, m.responseId, `执行回复 · ${m.memberId}`, projected.content);
+        }
+        if (!memberId && !input.invocationId && kinds.includes('docs')) {
+          const obligations = this.store.obligations.list(c.id);
+          const originBySource = new Map(messages.filter(m => m.author === 'user' && m.sourceId).map(m => [m.sourceId, m.id]));
+          const originByRoot = new Map(obligations.filter(o => !o.parentId).map(o => [o.id, originBySource.get(o.originSourceId)]));
+          for (const child of obligations) {
+            const origin = child.parentId && originByRoot.get(child.parentId);
+            if (!origin) continue;
+            for (const receipt of child.reportReceipts ?? []) {
+              if (scanned > 10000) break;
+              const { report, decision, reportRevision } = receipt;
+              add('docs', c.id, receipt.returnSourceId, '验证报告 · 第 ' + reportRevision + ' 版',
+                [report.version, report.summary, decision?.reason].filter(Boolean).join('\n'), origin);
+            }
+          }
+          for (const f of this.store.factors.ownerMaterials(c.id)) {
+            if (scanned > 10000) break;
+            const title = { note: '成员笔记', observation: '专属资料', expression: '获准表达' }[f.kind];
+            add('docs', c.id, f.id, title, [f.content, ...(f.expressionOptions ?? [])].join('\n'));
+          }
         }
         for (const a of this.store.artifacts.detail(c.id).artifacts ?? []) if (a.headVersionId) { const result = this.store.artifacts.content(a.headVersionId); add('docs', c.id, a.id, a.name, result.content); }
         for (const m of this.current(c.id, memberId, executionScope)) if (!hits.some(h => h.kind === 'memory' && h.id === m.versionId)) add('memory', c.id, m.versionId, m.key, m.content);

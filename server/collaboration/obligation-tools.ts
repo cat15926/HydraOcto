@@ -48,6 +48,7 @@ const ordinary = [
 interface ObligationToolScope {
   externalScope?:import('../../shared/obligations.js').ExternalScope;
   handoffPolicy?: HandoffPolicy;
+  reportAcceptancePolicy?: 'owner-review-v1';
   obligationPolicy?: boolean;
   packageReplyReceipt?: true;
   finalTextPolicy?: 'registered-v1';
@@ -76,6 +77,11 @@ export function obligationTools(scope: ObligationToolScope) {
       obligationId: text, condition: text, deadline: text,
       kind: { type: 'string', enum: ['event', 'timer'] },
     }, ['obligationId', 'condition', 'deadline']),
+  });
+  if (scope.reportAcceptancePolicy==='owner-review-v1') tools.push({
+    name:'obligation_review_report',
+    description:'Review a specific delivered report listed in obligation_list.receipts. Decide accept, supplement, or rework and give the reason. A failed test can be a valid report. Accepting returns control to you without closing your goal. Supplement or rework sends the same assignment back to its author; end this turn. The tested project version remains fixed.',
+    inputSchema:object({obligationId:text,childId:text,reportRevision:{type:'integer',minimum:1},decision:{type:'string',enum:['accept','supplement','rework']},reason:text},['obligationId','childId','reportRevision','decision','reason']),
   });
   if (scope.externalScope && !scope.projectWork) tools.push(
     {name:'obligation_external_request',description:'Ask the operator to authorize exactly one external write on this commitment. Choose the exact target. End the turn to await their decision. Targets: '+JSON.stringify(scope.externalScope.targets),inputSchema:object({obligationId:text,targetId:{type:'string',enum:scope.externalScope.targets.map(t=>t.id)}},['obligationId','targetId'])},

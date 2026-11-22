@@ -102,6 +102,7 @@ test('a real responsibility revision is linked to the exact subrequest and evide
     h.tool(verify,'obligation_report',{obligationId:child.id,version:'v1',outcome:'passed',summary:'目录一致。',evidenceId:e.id});
     h.finish(verify,'目录一致。');
     const resumed=h.run();
+    h.tool(resumed,'obligation_review_report',{obligationId:root.id,childId:child.id,reportRevision:1,decision:'accept',reason:'目录回执完整。'});
     h.tool(resumed,'obligation_deliver',{obligationId:root.id,summary:'已核对。'});h.finish(resumed,'已核对。');
     const views=h.factors.list(h.cid);
     const report=views.findLast(f=>f.obligationRef?.id===child.id)!;

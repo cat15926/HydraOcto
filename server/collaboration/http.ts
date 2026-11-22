@@ -29,6 +29,13 @@ function id(value: unknown): string {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(result)) throw new AppError(400, 'ID 仅允许字母、数字、下划线和连字符。');
   return result;
 }
+function readProjection(url: URL, allowed: string[]) {
+  const keys = [...url.searchParams.keys()];
+  if (new Set(keys).size !== keys.length || keys.some(key => !allowed.includes(key))) {
+    throw new AppError(400, '查看范围无效。');
+  }
+  return url.searchParams.has('viewer') ? id(url.searchParams.get('viewer')) : undefined;
+}
 function revision(value: unknown, label: string, minimum = 0): number { if (!Number.isSafeInteger(value) || (value as number) < minimum) throw new AppError(400, `${label} 需要有效版本号。`, 'invalid_revision'); return value as number; }
 function memberIds(value: unknown, limit=10): string[] {
   if (!Array.isArray(value) || !value.length || value.length > limit) throw new AppError(400, '请选择 1–'+limit+' 名成员。');
@@ -96,6 +103,13 @@ export function collaborationHttp(deps: HttpDependencies) {
     async handle(request: IncomingMessage, response: ServerResponse, url: URL): Promise<boolean> {
       const path = decodeURIComponent(url.pathname);
       if (!/^\/api\/(native-history(?:\/|$)|collaboration(?:\/|$)|conversations(?:\/|$)|members(?:\/|$)|accounts(?:\/|$)|invocations(?:\/|$)|deliveries(?:\/|$)|ordinary-tasks(?:\/|$)|managed-artifacts(?:\/|$)|artifact-approvals(?:\/|$)|managed-jobs(?:\/|$)|runtime-interactions(?:\/|$)|sources(?:\/|$)|mention-groups(?:\/|$)|input-handoffs(?:\/|$)|cross-grants(?:\/|$)|actions(?:\/|$)|conditions(?:\/|$))/.test(path)) return false;
+      // The observer polls its own allowlisted endpoint. An unsupported audience
+      // on a local-owner endpoint must never silently select the owner response.
+      if (request.method === 'GET' && (url.searchParams.has('scope') ||
+          url.searchParams.has('viewer') && path !== '/api/collaboration/search' &&
+          !/^\/api\/conversations\/[^/]+(?:\/(?:export|factors|attachments\/[^/]+\/image))?$/.test(path))) {
+        throw new AppError(400, '此接口不提供所选阅读范围。');
+      }
       const { store, engine, json } = deps;
       const shot=/^\/api\/invocations\/([^/]+)\/browser-evidence\/([a-f0-9-]{36})\/(before|after)\.png$/.exec(path);
       if(request.method==='GET' && shot) {
@@ -141,10 +155,11 @@ export function collaborationHttp(deps: HttpDependencies) {
       }
       const conversation = /^\/api\/conversations\/([^/]+)$/.exec(path);
       if (request.method === 'GET' && conversation) {
-        const cid = conversation[1]!, viewer = url.searchParams.get('viewer');
+        const cid = conversation[1]!, viewer = readProjection(url, ['viewer']);
         if (viewer) json(response, 200, store.visibility.view(cid, viewer));
         else {
           const detail = store.detail(cid);
+          detail.ownerMaterials = store.factors.ownerMaterials(cid);
           detail.obligations = store.obligations.operatorList(cid);
           detail.opinionRounds = store.obligations.opinions.list(cid);
           detail.versionPackages = store.versionPackages.list(cid);
@@ -154,14 +169,16 @@ export function collaborationHttp(deps: HttpDependencies) {
         return true;
       }
       const exportConversation = /^\/api\/conversations\/([^/]+)\/export$/.exec(path);
-      if (request.method === 'GET' && exportConversation) { const value = store.visibility.export(exportConversation[1]!, url.searchParams.get('viewer') ?? undefined, url.searchParams.get('messageIds')?.split(',')); response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': 'attachment; filename=conversation.json', 'Cache-Control': 'no-store' }); response.end(JSON.stringify(value, null, 2)); return true; }
+      if (request.method === 'GET' && exportConversation) { const value = store.visibility.export(exportConversation[1]!, readProjection(url, ['viewer', 'messageIds']), url.searchParams.get('messageIds')?.split(',')); response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': 'attachment; filename=conversation.json', 'Cache-Control': 'no-store' }); response.end(JSON.stringify(value, null, 2)); return true; }
       if (request.method === 'GET' && path === '/api/collaboration/search') {
+        const viewer = readProjection(url, ['viewer', 'q', 'mode', 'conversationId', 'kinds']);
         const controller = new AbortController(); const abort = () => controller.abort(); response.once('close', abort);
-        try { json(response, 200, await store.memory.search({ query: url.searchParams.get('q') ?? '', mode: url.searchParams.get('mode') ?? 'lexical', conversationId: url.searchParams.get('conversationId') ?? undefined, memberId: url.searchParams.get('viewer') ?? undefined, kinds: url.searchParams.get('kinds')?.split(','), signal: controller.signal })); } finally { response.off('close', abort); } return true;
+        try { json(response, 200, await store.memory.search({ query: url.searchParams.get('q') ?? '', mode: url.searchParams.get('mode') ?? 'lexical', conversationId: url.searchParams.get('conversationId') ?? undefined, memberId: viewer, kinds: url.searchParams.get('kinds')?.split(','), signal: controller.signal })); } finally { response.off('close', abort); } return true;
       }
       const inputSnapshot = /^\/api\/invocations\/([^/]+)\/input$/.exec(path);
       if (request.method === 'GET' && inputSnapshot) { json(response, 200, store.input(inputSnapshot[1]!) ?? { manifest: null, prompt: null, reason: '历史执行未捕获实际输入；不事后重建。' }); return true; }
       if (request.method === 'GET' && path === '/api/collaboration/events') {
+        readProjection(url, ['after']);
         const raw = request.headers['last-event-id'] ?? url.searchParams.get('after') ?? '0';
         if (typeof raw !== 'string' || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new AppError(400, '事件游标无效。');
         let cursor = Number(raw); let ticks = 0;
@@ -192,15 +209,15 @@ export function collaborationHttp(deps: HttpDependencies) {
       }
       const image = /^\/api\/conversations\/([^/]+)\/attachments\/([^/]+)\/image$/.exec(path);
       if (request.method === 'GET' && image) {
-        const viewer = url.searchParams.get('viewer');
-        const { attachment, bytes } = store.workbench.sentImage(image[1]!, image[2]!, viewer === null ? undefined : id(viewer));
+        const viewer = readProjection(url, ['viewer']);
+        const { attachment, bytes } = store.workbench.sentImage(image[1]!, image[2]!, viewer);
         response.writeHead(200, { 'Content-Type': attachment.mediaType, 'Content-Length': bytes.length,
           'Cache-Control': 'no-store', 'Cross-Origin-Resource-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff' });
         response.end(bytes); return true;
       }
       const attachment = /^\/api\/conversations\/([^/]+)\/attachments\/([^/]+)$/.exec(path);
       if (request.method === 'GET' && attachment) { const result = store.workbench.attachmentContent(attachment[2]!); if (result.attachment.conversationId !== attachment[1]) throw new AppError(404, '附件不属于此会话。'); json(response, 200, result); return true; }
-      if (request.method === 'GET' && path === '/api/collaboration/event-page') { const after = Number(url.searchParams.get('after') ?? '0'); if (!Number.isSafeInteger(after) || after < 0) throw new AppError(400, '事件游标无效。'); const events = store.events(after, undefined, 1000); json(response, 200, { events, nextCursor: events.at(-1)?.id ?? after, hasMore: !!events.length && events.at(-1)!.id < store.cursor() }); return true; }
+      if (request.method === 'GET' && path === '/api/collaboration/event-page') { readProjection(url, ['after']); const after = Number(url.searchParams.get('after') ?? '0'); if (!Number.isSafeInteger(after) || after < 0) throw new AppError(400, '事件游标无效。'); const events = store.events(after, undefined, 1000); json(response, 200, { events, nextCursor: events.at(-1)?.id ?? after, hasMore: !!events.length && events.at(-1)!.id < store.cursor() }); return true; }
       if (request.method === 'POST') {
         deps.verifyCsrf(request); const uploadLimit = /^\/api\/conversations\/[^/]+\/attachments$/.test(path) ? imageUploadJsonLimit : undefined;
         const body = object(await deps.readJson(request, uploadLimit));

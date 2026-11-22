@@ -61,6 +61,43 @@ function verificationDispatch(child:Obligation, detail:ConversationDetail, name:
   return {label:'等待 ' + name + ' 验证', status:'已派发 · ' + acceptance};
 }
 
+const testResults = { passed:'验证通过', failed:'验证未通过', blocked:'验证受阻' };
+const reportDecisions = { accept:'已验收', supplement:'要求补充', rework:'要求返工' };
+
+function ReviewedReport({child, name, detail}: {child:Obligation; name:(id:string)=>string; detail:ConversationDetail}) {
+  const receipts = child.reportReceipts ?? [];
+  const latest = receipts.at(-1);
+  const reviewer = child.returnTo ? name(child.returnTo.memberId) : '发起者';
+  function entry(receipt: typeof receipts[number]) {
+    const { report, decision } = receipt;
+    const response = detail.invocations.find(i => i.id === report.invocationId)?.responseId;
+    const message = response && detail.messages.find(m => !m.deletedAt && m.responseId === response && m.memberId === child.owner.memberId);
+    const waiting = !decision && receipt === latest && child.state === 'awaiting_acceptance';
+    return <div className="cc-obligation-report" key={receipt.reportRevision}>
+      <strong>第 {receipt.reportRevision} 版报告已提交</strong>
+      <dl>
+        <dt>验证结论</dt><dd>{testResults[report.outcome]}</dd>
+        <dt>受验版本</dt><dd>{report.version}</dd>
+        <dt>验收决定</dt><dd>{decision ? reviewer + ' · ' + reportDecisions[decision.kind] : waiting ? '等待' + reviewer + '验收' : '未记录决定'}</dd>
+      </dl>
+      <p>{report.summary}</p>
+      {decision && <p>决定依据：{decision.reason}</p>}
+      <small>{report.authority === 'project_test' ? '项目测试回执' : '成员回报'}{report.evidenceIds.length > 0 && ' · ' + report.evidenceIds.length + ' 条证据'}</small>
+      {message && <a href={'#message-'+message.id}>查看验证回复</a>}
+    </div>;
+  }
+  const state = child.state === 'awaiting_acceptance' ? '报告待验收' : labels[child.state];
+  const awaitingReceipt = child.report && child.report.invocationId !== latest?.report.invocationId;
+  return <section className="cc-obligation-child">
+    <strong>{name(child.owner.memberId)} · 子委托{state}</strong>
+    <p>{child.acceptance}</p>
+    {awaitingReceipt && <small>已登记验证结论，报告提交待确认</small>}
+    {latest && entry(latest)}
+    {receipts.length > 1 && <details><summary>历史报告（{receipts.length - 1}）</summary>
+      {receipts.slice(0,-1).reverse().map(entry)}</details>}
+  </section>;
+}
+
 export function ObligationReceipt({item,rows,detail,members,command,refresh,onMessage}:Props) {
   const [action,setAction] = useState<Form>(), [note,setNote] = useState(''), [target,setTarget] = useState('');
   const [externalChoice,setExternalChoice]=useState('');
@@ -86,6 +123,16 @@ export function ObligationReceipt({item,rows,detail,members,command,refresh,onMe
     if (item.externalOperation?.stage==='approval' && item.state==='waiting') return '等你授权 · '+item.externalOperation.target.title;
     if (item.externalOperation?.stage==='unknown' && item.state!=='cancelled') return '外部结果待核查';
     if (item.state === 'waiting' && timer) return '等待约定时间';
+    const recent = children.at(-1);
+    if (recent?.reportAcceptancePolicy === 'owner-review-v1') {
+      const latest = recent.reportReceipts?.at(-1);
+      if (item.state === 'open' && recent.state === 'awaiting_acceptance' && latest && !latest.decision)
+        return '验证报告已提交 · 等待' + name(recent.returnTo?.memberId ?? item.owner.memberId) + '验收';
+      if (item.state === 'open' && recent.state === 'delivered' && latest?.decision?.kind === 'accept')
+        return '验证报告已验收 · 原委托处理中';
+      if (item.state === 'delegated' && recent.state === 'open' && latest?.decision && latest.decision.kind !== 'accept')
+        return '等待' + name(recent.owner.memberId) + (latest.decision.kind === 'supplement' ? '补充报告' : '返工后提交报告');
+    }
     if (current && current.currentSourceId === current.originSourceId && ['delegated','blocked'].includes(item.state)) {
       const dispatch = dispatches.get(current.id);
       if (dispatch && (item.state === 'delegated' || current.state === 'blocked' && dispatch.terminal)) {
@@ -149,7 +196,9 @@ export function ObligationReceipt({item,rows,detail,members,command,refresh,onMe
       {groups.map(group => <GroupResults key={group.id} group={group} name={name} />)}
       {detail.versionPackages?.filter(bundle => bundle.obligationId === item.id).map(bundle => <VersionPackageReceipt key={bundle.id} bundle={bundle} conversationId={detail.conversation.id} command={command} refresh={refresh} />)}
       {rounds.map(round => <OpinionRoundReceipt key={round.id} round={round} name={name} onMessage={onMessage} />)}
-      {children.map(child=><div className="cc-obligation-child" key={child.id}><strong>{name(child.owner.memberId)} · {child.report?{passed:'验证通过',failed:'验证未通过',blocked:'验证受阻'}[child.report.outcome]:labels[child.state]}</strong>
+      {children.map(child => child.reportAcceptancePolicy === 'owner-review-v1' && (child.report || child.reportReceipts?.length)
+        ? <ReviewedReport key={child.id} child={child} name={name} detail={detail} />
+        : <div className="cc-obligation-child" key={child.id}><strong>{name(child.owner.memberId)} · {child.report?testResults[child.report.outcome]:labels[child.state]}</strong>
         <p>{child.report?.summary??child.acceptance}</p>{child.version&&<small title={child.version}>验证版本：{child.version}</small>}
         {dispatches.has(child.id) && <small>首次投递与接单 · {dispatches.get(child.id)?.status}</small>}
         {child.report && <small>{child.report.authority==='project_test'?'项目测试回执':'成员回报'}{child.report.evidenceIds.length?' · '+child.report.evidenceIds.length+' 条证据':''}</small>}

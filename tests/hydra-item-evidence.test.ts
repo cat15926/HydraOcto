@@ -65,6 +65,7 @@ test('owner return can correct a rejected row, cannot use peer or another room a
     const child=f.store.obligations.context(peer)[0]!;
     f.tool(peer,'obligation_report',{obligationId:child.id,version:'v1',outcome:'passed',summary:'记录编号：PEER-33。个人判断。'});
     f.finish(peer,'我已回报。');const author=f.run();assert.equal(f.store.contract(author).itemEvidenceField,'refs');
+    f.tool(author,'obligation_review_report',{obligationId:root.id,childId:child.id,reportRevision:1,decision:'accept',reason:'核对结果有据。'});
     const deliver=(summary:string,key='delivery')=>f.tool(author,'obligation_deliver',{obligationId:root.id,summary},key);
     for(const body of [invalid,JSON.stringify([{refs:['OTHER-78']}]),JSON.stringify([{refs:['PEER-33']}]),JSON.stringify([{refs:['16:00']}])]){
       assert.throws(()=>deliver(body),/第 1 行/);assert.equal(f.read(root.id).state,'open');assert.equal(f.read(root.id).delivery,undefined);
@@ -203,6 +204,7 @@ test('published labels are exact strings; the returned owner may repair the same
     const child=f.store.obligations.context(peer)[0]!;
     f.tool(peer,'obligation_report',{obligationId:child.id,version:'v1',outcome:'passed',summary:'北区 B-2 已核对。'});f.finish(peer,'已回报。');
     const author=f.run();
+    f.tool(author,'obligation_review_report',{obligationId:root.id,childId:child.id,reportRevision:1,decision:'accept',reason:'收到署名核对结果。'});
     assert.deepEqual(f.store.contract(author).itemNames,names);
     const table=(keys:unknown[])=>JSON.stringify(keys.map(item=>({item,refs:['QZ-618-3']})));
     const deliver=(body:string)=>f.tool(author,'obligation_deliver',{obligationId:root.id,summary:body},'deliver');

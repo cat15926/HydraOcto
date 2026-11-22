@@ -411,7 +411,8 @@ export class ObligationService {
         description:goal,ownerMemberId:run.memberId},id).task.id;
     }
     const t = this.store.tasks.getTask(taskId);
-    const o: Obligation = {id:randomUUID(), conversationId:run.conversationId, taskId, ownerRevision:t.ownerRevision, owner:member, goal,
+    const reportAcceptancePolicy = this.store.contract(id).reportAcceptancePolicy;
+    const o: Obligation = {...(reportAcceptancePolicy && {reportAcceptancePolicy}),id:randomUUID(), conversationId:run.conversationId, taskId, ownerRevision:t.ownerRevision, owner:member, goal,
       acceptance:acceptBy === 'user' ? '用户确认最终交付' : '向用户公开交付', acceptBy, ...(userAcceptance && {userAcceptance}), state:'open', originSourceId:source.id,
       originInvocationId:id, currentSourceId:source.id, reminderCount:0, revision:0, createdAt:now(), updatedAt:now()};
     this.save(o,'opened'); this.link(source.id,o.id);
@@ -420,24 +421,30 @@ export class ObligationService {
   }
   /** Called from inside the existing authorized A2A creation command. Throwing rolls back the delivery too. */
   bindDelegation(id: string, source: SourceWork, input: ObligationDelegation) {
-    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !['obligationId','version','acceptance'].includes(k))) throw new AppError(400,'交付约定参数无效。');
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !['obligationId','version','acceptance','requiredOutcome'].includes(k))) throw new AppError(400,'交付约定参数无效。');
     const {o:parent, run} = this.authorize(id,input.obligationId);
     if (parent.parentId || !['open','blocked'].includes(parent.state) || source.kind !== 'a2a' || source.parentInvocationId !== id ||
         source.conversationId !== run.conversationId || source.requestedTargets.length !== 1 || source.authorMemberId !== run.memberId ||
         source.requestedTargets[0] === run.memberId || source.visibility || source.excerptRefs?.length) conflict('子委托必须来自负责人的准确执行并指向一位独立成员。');
     const version = value(input.version,'受验版本',256), acceptance = value(input.acceptance,'验收条件');
+    if (input.requiredOutcome !== undefined && (!parent.reportAcceptancePolicy || input.requiredOutcome !== 'passed'))
+      conflict('此委托未约定支持的最终测试结论。');
     const authorTest = source.projectReview && this.proofs(id).findLast(e =>
       e.kind === 'tool' && e.detail.origin === 'project_author_test' && e.detail.name === 'project_npm_test' && e.detail.state === 'tested' &&
       e.detail.treeExited === true && e.detail.snapshotSha256 === version && Array.isArray(e.detail.argv));
     if (source.projectReview && (!/^[a-f0-9]{64}$/.test(version) || !authorTest)) conflict('项目评审必须绑定作者实际检查的快照 SHA-256 和命令。');
     if (this.store.contract(id).projectWork && !source.projectReview) conflict('项目责任验证需要使用获准的项目评审委托。');
     const previous = this.raw(parent.conversationId).filter(o => o.parentId === parent.id).at(-1);
+    if (previous?.reportAcceptancePolicy && previous.state === 'awaiting_acceptance')
+      conflict('上一份报告仍待验收。请先作出决定，或通过独立征询收集其他成员意见。');
     if (previous?.projectReview && !source.projectReview) conflict('项目复验必须沿用项目评审权限。');
     if (previous && previous.state === 'blocked') {
       previous.state = 'cancelled'; previous.reason = '负责人已另行委托复验。'; this.save(previous,'superseded');
     }
     const owner = this.endpoint(parent.conversationId, source.requestedTargets[0]);
-    const child: Obligation = {id:randomUUID(),conversationId:parent.conversationId,parentId:parent.id,owner,returnTo:parent.owner,
+    const child: Obligation = {...(parent.reportAcceptancePolicy && {reportAcceptancePolicy:parent.reportAcceptancePolicy}),
+      ...((input.requiredOutcome || (previous?.report?.outcome !== 'passed' && previous?.requiredOutcome)) && {requiredOutcome:'passed' as const}),
+      id:randomUUID(),conversationId:parent.conversationId,parentId:parent.id,owner,returnTo:parent.owner,
       goal:source.content,acceptance,version,acceptBy:'report',state:'open',originSourceId:source.id,originInvocationId:id,
       currentSourceId:source.id,reminderCount:0,revision:0,createdAt:now(),updatedAt:now(),...(authorTest ? {projectReview:true,testArgv:authorTest.detail.argv as string[]} : {})};
     this.save(child,'delegated'); this.link(source.id,child.id);
@@ -450,7 +457,7 @@ export class ObligationService {
   }
   private originalReview(o: Obligation): Observation | undefined {
     const receipt = this.store.db.prepare('SELECT i.id AS invocationId, i.response_id AS id FROM cc_consumptions x JOIN cc_invocations i ON i.response_id=x.response_id WHERE x.source_id=? AND i.member_id=? ORDER BY x.rowid LIMIT 1')
-      .get(o.originSourceId,o.owner.memberId) as unknown as Observation | undefined;
+      .get(o.reportSourceId ?? o.originSourceId,o.owner.memberId) as unknown as Observation | undefined;
     return receipt;
   }
   private report(id: string, args: Record<string,unknown>) {
@@ -459,7 +466,7 @@ export class ObligationService {
     const outcome = args.outcome;
     if (!o.parentId || o.state !== 'open' || args.version !== o.version || !['passed','failed','blocked'].includes(String(outcome))) conflict('回报需要匹配当前子责任和固定版本。');
     const summary = value(args.summary,'回报说明'), evidenceIds: string[] = [];
-    const report: ObligationReport = {outcome:outcome as ObligationReport['outcome'],version:o.version!,summary,invocationId:id,evidenceIds,authority:'member'};
+    const report: ObligationReport = {outcome:outcome as ObligationReport['outcome'],version:o.version!,summary,invocationId:id,evidenceIds,authority:'member',...(o.reportAcceptancePolicy && {submittedAt:now()})};
     if (o.projectReview && outcome !== 'blocked') {
       const original = this.originalReview(o);
       if (!original) conflict('找不到准确项目评审执行。');
@@ -481,6 +488,39 @@ export class ObligationService {
     }
     o.report = report; o.state = 'delivery_pending'; return this.save(o,'report_submitted');
   }
+  private reviewReport(id: string, args: Record<string,unknown>) {
+    const {o:parent,run} = this.authorize(id,args.obligationId);
+    const child = this.row(parent.conversationId,value(args.childId,'子责任编号',100));
+    const receipt = child.reportReceipts?.at(-1);
+    if (!this.store.contract(id).reportAcceptancePolicy || !parent.reportAcceptancePolicy || !child.reportAcceptancePolicy ||
+        parent.parentId || parent.state !== 'open' || child.parentId !== parent.id || child.state !== 'awaiting_acceptance' ||
+        !child.returnTo || !same(child.returnTo,parent.owner) || !receipt || receipt.decision ||
+        receipt.reportRevision !== args.reportRevision || child.report?.invocationId !== receipt.report.invocationId)
+      conflict('请在原委托中验收当前送达且尚未决定的报告版本。');
+    const kind = args.decision, reason = value(args.reason,'验收决定依据');
+    if (kind !== 'accept' && kind !== 'supplement' && kind !== 'rework') conflict('请选择接受、退回补充或要求返工。');
+    receipt.decision = {kind,reason,invocationId:run.id,decidedAt:now()};
+    if (kind === 'accept') {
+      child.state = 'delivered';
+      this.save(child,'report_accepted');
+      this.save(parent,'report_decided',child.id);
+      return child;
+    }
+    const scope = child.projectReview ? this.store.artifacts.get<SourceWork>('cc_sources',child.originSourceId).projectReview : undefined;
+    if (child.projectReview) {
+      this.checkProjectIdentity(child);
+      if (!scope) conflict('缺少原项目评审授权。');
+    }
+    this.wake(child,'请根据原验收方的要求' + (kind === 'supplement' ? '补充报告' : '返工') +
+      '。受验版本：' + child.version + '。要求：' + reason,id,scope);
+    child.reportSourceId = child.currentSourceId;
+    child.state = 'open'; child.reminderCount = 0; delete child.report; delete child.reason;
+    parent.state = 'delegated';
+    this.save(child,'report_revision_requested');
+    this.save(parent,'waiting_for_child',child.id);
+    return child;
+  }
+
   private deliver(id: string, args: Record<string,unknown>) {
     const {o} = this.authorize(id,args.obligationId);
     if (o.parentId || o.state !== 'open') conflict('当前责任尚不具备最终交付条件。');
@@ -498,7 +538,7 @@ export class ObligationService {
       checkItemEvidence(this.publicText(args.summary),c.itemEvidenceField,this.itemMaterials(id,c.itemEvidenceField,o),c.itemNames);
     }
     const last = this.raw(o.conversationId).filter(x => x.parentId === o.id).at(-1);
-    if (last && (last.state !== 'delivered' || last.report?.outcome !== 'passed')) conflict('子委托未通过，不能完成最终交付。');
+    if (last && (last.state !== 'delivered' || (!last.reportAcceptancePolicy || last.projectReview || last.requiredOutcome) && last.report?.outcome !== 'passed')) conflict('子委托未通过，不能完成最终交付。');
     const turn=this.store.contract(o.originInvocationId).roomRuleTurn;
     if(!o.parentId && turn?.kind==='host' && turn.openingPolicy==='receipt-v1' &&
        !this.store.roomRules.ownsPublicRoot(o.id,o.conversationId,o.owner.memberId,o.owner.instanceId))
@@ -544,14 +584,17 @@ export class ObligationService {
   }
   tool(id: string, name: string, args: Record<string,unknown>, callId: string) {
     this.actor(id);
-    const keys:Record<string,string[]> = {obligation_list:[],obligation_open:['goal','acceptance'],obligation_handoff:['obligationId','targetMemberId','reason'],obligation_report:['obligationId','version','outcome','summary','evidenceId'],obligation_deliver:['obligationId','summary','publication'],obligation_wait:['obligationId','condition','deadline','kind']};
+    const keys:Record<string,string[]> = {obligation_list:[],obligation_open:['goal','acceptance'],obligation_handoff:['obligationId','targetMemberId','reason'],obligation_report:['obligationId','version','outcome','summary','evidenceId'],obligation_review_report:['obligationId','childId','reportRevision','decision','reason'],obligation_deliver:['obligationId','summary','publication'],obligation_wait:['obligationId','condition','deadline','kind']};
     if(name==='obligation_deliver' && this.store.contract(id).itemEvidenceField)keys.obligation_deliver!.push('missingEvidence');
     if (!keys[name] || Object.keys(args).some(k => !keys[name]!.includes(k))) throw new AppError(400,'责任工具参数无效；身份与执行只能由平台提供。');
     if (name === 'obligation_list') {
       const obligations = this.context(id);
       const receipts = obligations.filter(o => !o.parentId).flatMap(o => this.raw(o.conversationId)
-        .filter(child => child.parentId === o.id && child.report && (ended(child) || child.state === 'blocked'))
-        .map(child => ({obligationId:o.id,childId:child.id,version:child.version,state:child.state,report:child.report})));
+        .filter(child => child.parentId === o.id && child.report && (child.reportAcceptancePolicy
+          ? child.reportReceipts?.at(-1)?.report.invocationId === child.report.invocationId
+          : ended(child) || child.state === 'blocked'))
+        .map(child => ({obligationId:o.id,childId:child.id,version:child.version,state:child.state,report:child.report,
+          ...(child.reportReceipts?.length && {reportRevision:child.reportReceipts.at(-1)!.reportRevision, decision:child.reportReceipts.at(-1)!.decision})})));
       if(receipts.length && this.store.contract(id).deliveryEvidencePolicy==='source-grounded-v1') return {
         obligations,receipts,
         reportGuidance:'按 version 核对回报对应哪一版。authority 为 member 时，summary 是署名成员对该版本的回报；需要以原件为依据的结论，还要核对你实际可读的材料。authority 为 project_test 时，平台核验了该版本约定检查的回执，适用范围限于实际检查。'
@@ -574,6 +617,7 @@ export class ObligationService {
       switch (name) {
         case 'obligation_open': obligation = this.open(id,args,key); break;
         case 'obligation_report': obligation = this.report(id,args); break;
+        case 'obligation_review_report': obligation = this.reviewReport(id,args); break;
         case 'obligation_deliver': obligation = this.deliver(id,args); break;
         case 'obligation_wait': obligation = this.wait(id,args); break;
         default: throw new AppError(400,'未知责任工具。');
@@ -596,10 +640,10 @@ export class ObligationService {
     if (o.state === 'blocked' && o.reason === reason || ended(o)) return o;
     o.state = 'blocked'; o.reason = reason; delete o.blockedReturnSourceId; return this.save(o,'blocked');
   }
-  private wake(o: Obligation, content: string, parentInvocationId?:string) {
+  private wake(o: Obligation, content: string, parentInvocationId?:string, projectReview?:SourceWork['projectReview']) {
     const owner = this.endpoint(o.conversationId,o.owner.memberId);
     if (!same(o.owner,owner)) conflict('接回成员代次已变化。');
-    const source = this.store.admitSource({conversationId:o.conversationId,kind:'job_result',requestedTargets:[owner.memberId], coordinationOriginSourceId:o.originSourceId, ...(parentInvocationId && {parentInvocationId,authorMemberId:this.store.invocation(parentInvocationId).memberId}),
+    const source = this.store.admitSource({conversationId:o.conversationId,kind:'job_result',requestedTargets:[owner.memberId], ...(projectReview && {projectReview}), coordinationOriginSourceId:o.originSourceId, ...(parentInvocationId && {parentInvocationId,authorMemberId:this.store.invocation(parentInvocationId).memberId}),
       content:'责任 ' + o.id + ' · ' + o.goal + '\n' + content + '\n请先查询本轮委托，再决定下一步。',depth:0});
     o.currentSourceId = source.id; o.wakeSourceId = source.id; this.link(source.id,o.id);
   }
@@ -693,8 +737,9 @@ export class ObligationService {
       this.owner(parent);
       if (parent.taskId && this.store.tasks.getTask(parent.taskId).pendingHandoffId) return;
       const pass = child.state === 'delivered' && child.report?.outcome === 'passed';
+      const summary = child.reportAcceptancePolicy ? child.reason : child.report?.summary ?? child.reason;
       this.wake(parent, '子委托 ' + child.id + '，版本 ' + child.version + '。' +
-        (child.report?.summary ?? child.reason ?? '没有取得有效结论。') +
+        (summary ?? '没有取得有效结论。') +
         (pass ? '\n独立核验通过，可决定向用户交付。' : '\n核验未通过，请安排复验或说明阻塞。'));
       parent.state = pass ? 'open' : 'blocked'; parent.reason = pass ? undefined : '子责任未通过，需要负责人处理。';
       parent.blockedReturnSourceId = pass ? undefined : parent.currentSourceId;
@@ -796,6 +841,20 @@ export class ObligationService {
         if (o.projectReview && o.report.outcome === 'passed') {
           this.checkProjectIdentity(o);
           if (!this.reviewedFiles(o)) conflict('受验文件读取后已变化或缺少结束核对。');
+        }
+        if (o.reportAcceptancePolicy) {
+          const parent = this.owner(this.row(o.conversationId,o.parentId!));
+          if (parent.state !== 'delegated' || !o.returnTo || !same(o.returnTo,parent.owner) || this.latestChild(parent)?.id !== o.id)
+            conflict('原验收人或对应子委托已变化，报告暂未送达。');
+          const reportRevision = (o.reportReceipts?.length ?? 0) + 1;
+          this.wake(parent,'子委托 ' + o.id + ' 的第 ' + reportRevision + ' 版报告已送达。受验版本：' +
+            o.version + '。结论：' + o.report.outcome + '。' + o.report.summary +
+            '。请用 obligation_review_report 登记接受、补充或返工，并给出依据。');
+          parent.state = 'open'; parent.reminderCount = 0; delete parent.reason;
+          (o.reportReceipts ??= []).push({reportRevision, report:o.report, submittedAt:o.report.submittedAt ?? now(), deliveredAt:now(), returnSourceId:parent.currentSourceId});
+          o.state = 'awaiting_acceptance'; this.save(o,'report_delivered');
+          this.save(parent,'report_received',o.id);
+          return;
         }
         o.state = o.report.outcome === 'passed' ? 'delivered' : 'blocked';
         if (o.state === 'blocked') o.reason = o.report.summary;

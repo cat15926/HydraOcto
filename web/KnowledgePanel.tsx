@@ -78,6 +78,17 @@ export function KnowledgePanel({ detail, members, command, refresh, choose, onCl
   const abort = useRef<AbortController | undefined>(undefined), viewAbort = useRef<AbortController | undefined>(undefined);
   const menu = useRef<HTMLDetailsElement>(null);
   const [locateMemory, setLocateMemory] = useState<string>();
+  const [materialTarget, setMaterialTarget] = useState<string>();
+  const materialList = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!materialTarget || viewer || tab !== 'visibility') return;
+    const row = [...(materialList.current?.querySelectorAll('details') ?? [])].find(item => item.dataset.materialId === materialTarget);
+    if (row) {
+      row.open = true;
+      row.querySelector('summary')?.focus();
+    }
+    setMaterialTarget(undefined);
+  }, [materialTarget, viewer, tab]);
   useEffect(() => { if (memoryFocus) { selectTab('memory'); setLocateMemory(undefined); } }, [memoryFocus]);
   useEffect(() => {
     const dismiss = (e: PointerEvent) => { if (menu.current && !menu.current.contains(e.target as Node)) menu.current.open = false; };
@@ -87,11 +98,12 @@ export function KnowledgePanel({ detail, members, command, refresh, choose, onCl
   useEffect(() => { if (!visible) { abort.current?.abort(); viewAbort.current?.abort(); setSearching(false); setViewLoading(false); } else if (tab === 'visibility' && viewer) void preview(viewer); }, [visible]);
   const accessKey = JSON.stringify([c.revision, members.map(m => [m.id, m.revision, m.enabled])]);
   const materials = useMemo(() => new Map<string, string>([
+    ...(detail.ownerMaterials ?? []).map(m => [`material:${m.id}`, JSON.stringify([m.revoked, m.sourceUnavailable])] as const),
     ...detail.messages.map(m => [`message:${m.id}`, JSON.stringify([m.revision, m.deletedAt, m.visibility])] as const),
     ...(detail.memoryVersions ?? []).map(v => [`memory:${v.id}`, JSON.stringify([v.revision, v.state])] as const),
     ...(detail.memories ?? []).map(e => [`entry:${e.id}`, JSON.stringify([e.revision, e.revokedAt])] as const),
     ...(detail.artifacts ?? []).map(a => [`artifact:${a.id}`, JSON.stringify([a.revision, a.headVersionId])] as const),
-  ]), [detail.messages, detail.memoryVersions, detail.memories, detail.artifacts]);
+  ]), [detail.messages, detail.ownerMaterials, detail.memoryVersions, detail.memories, detail.artifacts]);
   const previousAccess = useRef<{ authority: string; materials: Map<string, string> } | undefined>(undefined);
   useEffect(() => {
     const previous = previousAccess.current;
@@ -127,6 +139,17 @@ export function KnowledgePanel({ detail, members, command, refresh, choose, onCl
   function selectTab(next: KnowledgeTab) { cancelSearch(); viewAbort.current?.abort(); setViewLoading(false); setTab(next); setError(''); closeMenu(); if (next === 'visibility' && viewer && !view) void preview(viewer); }
   function locateResult(hit: SearchResult['hits'][number]) {
     if (hit.conversationId !== c.id) { choose(hit.conversationId); return; }
+    if (hit.originMessageId && detail.messages.some(m => m.id === hit.originMessageId)) {
+      if (onOpenTarget) onOpenTarget({ kind: 'message', conversationId: c.id, messageId: hit.originMessageId });
+      else { onClose(); requestAnimationFrame(() => document.getElementById('message-' + hit.originMessageId)?.focus()); }
+      return;
+    }
+    if (hit.kind === 'docs' && detail.ownerMaterials?.some(item => item.id === hit.id)) {
+      selectTab('visibility');
+      void preview('');
+      setMaterialTarget(hit.id);
+      return;
+    }
     if (onOpenTarget) {
       if (hit.kind === 'docs') { const artifact = detail.artifacts?.find(a => a.id === hit.id); if (artifact?.headVersionId) { onOpenTarget({ kind: 'artifact', conversationId: c.id, artifactId: artifact.id, versionId: artifact.headVersionId }); return; } }
       if (hit.kind === 'memory') { const version = detail.memoryVersions?.find(v => v.id === hit.id), entry = detail.memories?.find(e => e.id === version?.entryId); if (version && entry?.scope === 'conversation') { onOpenTarget({ kind: 'memory', conversationId: c.id, entryId: entry.id, versionId: version.id }); return; } }
@@ -173,16 +196,24 @@ export function KnowledgePanel({ detail, members, command, refresh, choose, onCl
           {searching ? <p className="cc-knowledge-loading" role="status">正在查找相关材料…</p> : results ? <div aria-label="检索结果" aria-live="polite">
             <div className="cc-knowledge-results-heading"><strong>{results.hits.length ? `找到 ${results.hits.length} 条材料` : '没有找到匹配材料'}</strong><span>{all ? '全部会话' : '本会话'}{results.truncated ? ' · 请缩小范围' : ''}</span></div>
             {!results.hits.length && <KnowledgeEmpty title="试试更短的关键词" description="也可以切换到全部会话，扩大搜索范围。" />}
-            {results.hits.map((h, i) => { const artifact = h.conversationId === c.id && h.kind === 'docs' ? detail.artifacts?.find(a => a.id === h.id) : undefined; return <article className="cc-material-result" key={`${h.kind}:${h.id}:${i}`}><div><span className="cc-knowledge-tag">{{ threads: '消息', docs: '资料', memory: '记忆', sessions: '执行回复' }[h.kind]}</span><strong>{h.title}</strong></div><p>{h.excerpt}</p>{artifact?.headVersionId ? <><button className="cc-knowledge-link" onClick={() => locateResult(h)}>打开产物版本 ↗</button><a href={`/api/managed-artifacts/versions/${artifact.headVersionId}/download`}>下载资料 ↗</a></> : <button className="cc-knowledge-link" onClick={() => locateResult(h)}>{h.conversationId !== c.id ? '打开所属会话' : h.kind === 'memory' ? '查看记忆' : '定位消息'} <span aria-hidden="true">↗</span></button>}</article>; })}
+            {results.hits.map((h, i) => { const artifact = h.conversationId === c.id && h.kind === 'docs' ? detail.artifacts?.find(a => a.id === h.id) : undefined; return <article className="cc-material-result" key={`${h.kind}:${h.id}:${i}`}><div><span className="cc-knowledge-tag">{{ threads: '消息', docs: '资料', memory: '记忆', sessions: '执行回复' }[h.kind]}</span><strong>{h.title}</strong></div><p>{h.excerpt}</p>{artifact?.headVersionId ? <><button className="cc-knowledge-link" onClick={() => locateResult(h)}>打开产物版本 ↗</button><a href={`/api/managed-artifacts/versions/${artifact.headVersionId}/download`}>下载资料 ↗</a></> : <button className="cc-knowledge-link" onClick={() => locateResult(h)}>{h.conversationId !== c.id ? '打开所属会话' : h.originMessageId ? '查看原委托' : h.kind === 'memory' ? '查看记忆' : detail.ownerMaterials?.some(item => item.id === h.id) ? '打开原文' : '定位消息'} <span aria-hidden="true">↗</span></button>}</article>; })}
           </div> : <KnowledgeEmpty title="让讨论中的信息随时可查" description="输入关键词，查找消息、文本资料、已收录记忆和成员回复。" />}
         </section>}
         {tab === 'memory' && <MemorySection scope="conversation" memories={detail.memories ?? []} versions={detail.memoryVersions ?? []} conversations={[c]} members={members} command={command} refresh={refresh} initialConversationId={c.id} targetVersion={locateMemory} pendingRequest={memoryFocus} visible={visible} openLibrary={() => openLibrary()} />}
         {<section hidden={tab !== 'visibility'} aria-label="可见范围">
-          <div className="cc-knowledge-section-intro"><h3>查看成员能读取的内容</h3><p>选择成员，查看其获权资料与会话消息。</p><a className="cc-knowledge-link" href={'/?observe='+encodeURIComponent(c.id)} target="_blank" rel="noreferrer">打开公开旁观视图 ↗</a></div>
-          <label className="cc-viewer-field">成员视角预览<select aria-label="成员视角预览" value={viewer} onChange={e => void preview(e.target.value)}><option value="">选择成员</option>{available.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select></label>
+          <div className="cc-knowledge-section-intro"><h3>会话阅读范围</h3><a className="cc-knowledge-link" href={'/?observe='+encodeURIComponent(c.id)} target="_blank" rel="noreferrer">打开公开旁观视图 ↗</a></div>
+          <label className="cc-viewer-field">查看范围<select aria-label="成员视角预览" value={viewer} onChange={e => void preview(e.target.value)}><option value="">本机用户 · 全部内容</option>{available.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select></label>
           {c.collaborationMode==='continuous' && available.map(m=><MemberMaterials key={c.id+':'+m.id} cid={c.id} memberId={m.id} name={m.name} members={available}
             latestMessage={detail.messages.at(-1)?.id} active={tab==='visibility' && viewer===m.id && visible} editable={!c.archivedAt&&!c.deletedAt&&!c.importedFor} command={command} />)}
-          {viewLoading ? <p className="cc-knowledge-loading" role="status">正在读取可见消息…</p> : !viewer ? <KnowledgeEmpty icon="eye" title="每位成员都有自己的可见范围" description="公开消息与获权私聊会在这里展示。" /> : view && <><div className="cc-knowledge-results-heading"><strong>{view.messages.length} 条可见消息</strong><a href={`/api/conversations/${c.id}/export?viewer=${encodeURIComponent(viewer)}`} download>按此范围导出 ↗</a></div>{!view.messages.length && <KnowledgeEmpty icon="eye" title="暂无可见消息" description="该成员目前没有可读取的会话消息。" />}{view.messages.map(m => <article className="cc-view-message" key={m.id}><small>{m.memberId ? members.find(x => x.id === m.memberId)?.name ?? m.memberId : m.author === 'user' ? '你' : '协作记录'}</small><p>{m.content}</p></article>)}</>}
+          {viewLoading ? <p className="cc-knowledge-loading" role="status">正在读取可见消息…</p> : !viewer ? tab === 'visibility' && <div className="cc-owner-materials" ref={materialList}>
+            <h4>成员资料与笔记</h4>
+            {!detail.ownerMaterials?.length && <p>本会话还没有留存的成员资料或笔记。</p>}
+            {detail.ownerMaterials?.map(item => <details key={item.id} data-material-id={item.id}>
+              <summary><span>{members.find(m => m.id === item.memberId)?.name ?? '原房间成员'} · {{ observation: '专属资料', note: '成员笔记', expression: '获准表达' }[item.kind]}{item.revoked && ' · 已撤回'}{item.sourceUnavailable && ' · 来源已失效'}</span><span className="cc-material-preview">{item.content}</span></summary>
+              <p>{item.content}</p>
+              {!!item.expressionOptions?.length && <ul aria-label="备选表达">{item.expressionOptions.map((option, index) => <li key={index}>{option}</li>)}</ul>}
+            </details>)}
+          </div> : view && <><div className="cc-knowledge-results-heading"><strong>{view.messages.length} 条可见消息</strong><a href={`/api/conversations/${c.id}/export?viewer=${encodeURIComponent(viewer)}`} download>按此范围导出 ↗</a></div>{!view.messages.length && <KnowledgeEmpty icon="eye" title="暂无可见消息" description="该成员目前没有可读取的会话消息。" />}{view.messages.map(m => <article className="cc-view-message" key={m.id}><small>{m.memberId ? members.find(x => x.id === m.memberId)?.name ?? m.memberId : m.author === 'user' ? '你' : '协作记录'}</small><p>{m.content}</p></article>)}</>}
         </section>}
         {tab === 'groups' && <section aria-label="成员组">
           <div className="cc-knowledge-section-intro"><h3>一次邀请多位成员</h3><p>在消息中使用 @组名，即可邀请组内成员。</p></div>

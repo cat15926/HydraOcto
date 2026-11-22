@@ -92,6 +92,7 @@ export interface SourceWork {
   roomRuleTurn?: RoomRuleTurn;
   packageReplyReceipt?: true;
   collectionOwnerPolicy?: 'same-execution-v1';
+  reportAcceptancePolicy?: 'owner-review-v1';
   deliveryEvidencePolicy?: 'source-grounded-v1';
   finalTextPolicy?: 'registered-v1';
   itemEvidenceField?: 'refs'|'sources';
@@ -134,7 +135,7 @@ export interface MemoryEntry { id: string; conversationId: string; key: string; 
 export interface MemoryLibraryDetail { memories: MemoryEntry[]; memoryVersions: MemoryVersion[]; conversations: Conversation[] }
 export interface MemoryVersion { id: string; entryId: string; conversationId: string; number: number; baseRevision: number; content: string; digest: string; state: 'candidate' | 'approved' | 'materialized' | 'rejected' | 'revoked' | 'stale'; revision: number; createdAt: string; approvedAt?: string; materializedAt?: string; revokedAt?: string; origin: { kind: 'user' | 'agent'; invocationId?: string; memberId?: string }; sourceRefs: MessageExcerpt[] }
 export interface MemorySnapshot { entryId: string; versionId: string; revision: number; key: string; content: string; digest: string }
-export interface SearchHit { kind: 'threads' | 'docs' | 'memory' | 'sessions'; conversationId: string; id: string; title: string; excerpt: string }
+export interface SearchHit { kind: 'threads' | 'docs' | 'memory' | 'sessions'; conversationId: string; id: string; title: string; excerpt: string; originMessageId?: string }
 export interface SearchResult { mode: 'lexical'; hits: SearchHit[]; truncated: boolean; scanned: number; degraded: false; scope: string }
 export interface McpReaderGrant { id:string; label:string; origin:string; tool:string; revision:string }
 export interface WorkspaceGrant { mcpReader?: McpReaderGrant; path: string; device: number; inode: number; authorizedAt: string; revision: number; mode: 'read-only' | 'project-work';
@@ -217,6 +218,7 @@ export interface ProjectFileExport {
   reason?: string;
 }
 export interface ConversationDetail {
+  ownerMaterials?: import('./factors.js').OwnerRoomMaterial[];
   opinionRounds?: import('./opinions.js').OpinionRound[];
   versionPackages?: import('./version-packages.js').VersionPackageView[];
   obligations?: import('./obligations.js').OperatorObligation[];
@@ -426,6 +428,7 @@ export interface ExecutionContractSnapshot {
   roomRuleTurn?: RoomRuleTurn;
   packageReplyReceipt?: true;
   collectionOwnerPolicy?: 'same-execution-v1';
+  reportAcceptancePolicy?: 'owner-review-v1';
   deliveryEvidencePolicy?: 'source-grounded-v1';
   /** Exact publication for a room-rule host is bound to one current root and one host instance. */
   roomPublicationRootId?: string;
@@ -519,6 +522,7 @@ export interface RuntimeRequest {
   roomRuleTurn?: RoomRuleTurn;
   packageReplyReceipt?: true;
   collectionOwnerPolicy?: 'same-execution-v1';
+  reportAcceptancePolicy?: 'owner-review-v1';
   deliveryEvidencePolicy?: 'source-grounded-v1';
   finalTextPolicy?: 'registered-v1';
   itemEvidenceField?: 'refs'|'sources';

@@ -198,3 +198,9 @@
 .cc-observer-delivery { margin-inline-start:.6rem; color:#356343; font-size:.85rem }
 .cc-observer-latest { position:sticky; bottom:1rem; display:block; margin:.5rem auto; border-radius:1rem; padding:.4rem .85rem; background:#fff; color:#31593b; border:1px solid #9eaf98 }
 .cc-observer-progress a:first-of-type { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden }
+
+.cc-owner-materials details { border-top: 1px solid var(--cc-line, #dde3dc); padding-block: .55rem; }
+.cc-owner-materials summary { cursor: pointer; }
+.cc-owner-materials .cc-material-preview { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-inline-start: 1rem; color: var(--cc-muted, #576859); }
+.cc-owner-materials details[open] .cc-material-preview { display: none; }
+.cc-owner-materials p, .cc-owner-materials li { white-space: pre-wrap; overflow-wrap: anywhere; }

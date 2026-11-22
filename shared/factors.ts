@@ -33,6 +33,16 @@ export interface FactorView {
     version?: string;
   };
 }
+export interface OwnerRoomMaterial {
+  id: string;
+  kind: 'observation' | 'expression' | 'note';
+  memberId?: string;
+  content: string;
+  expressionOptions?: string[];
+  createdAt: string;
+  revoked: boolean;
+  sourceUnavailable: boolean;
+}
 export interface IssueFactorInput {
   requestId: string;
   memberId: string;

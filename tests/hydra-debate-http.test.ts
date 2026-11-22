@@ -46,6 +46,7 @@ async function fixture() {
     const {obligations, receipts} = await tool('obligation_list',{});
     const root = obligations[0] ?? (await tool('obligation_open',{goal:'Collect five rounds of opinions, invite a judge and return the verdict.'})).obligation;
     if (receipts.length) {
+      await tool('obligation_review_report',{obligationId:root.id,childId:receipts[0].childId,reportRevision:1,decision:'accept',reason:'The judge explained the verdict for all five rounds.'});
       const summary = 'Verdict: ' + receipts[0].report.summary;
       await tool('obligation_deliver',{obligationId:root.id,summary});
       return summary;

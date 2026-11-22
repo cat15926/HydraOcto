@@ -35,6 +35,127 @@ function setup(path = ':memory:', workspace?: string) {
   return {owner,store,cid,ask,run,finish,tool,read,delegate};
 }
 
+type Harness = ReturnType<typeof setup>;
+
+function review(h: Harness, run: string, root: Obligation, child: Obligation, reportRevision: number,
+  decision: 'accept' | 'supplement' | 'rework' = 'accept', reason = '已核对报告所回答的问题。', key = randomUUID()) {
+  return h.tool(run, 'obligation_review_report', {obligationId:root.id, childId:child.id, reportRevision, decision, reason}, key);
+}
+
+test('24.1 the requester may accept a substantiated negative finding without turning it into a positive finding', async () => {
+  const h = setup();
+  try {
+    const writer = h.ask(), root = h.tool(writer, 'obligation_open', {goal:'交付数据核对结论'});
+    const child = h.delegate(writer, root);
+    h.finish(writer, '已委托。');
+    const peer = h.run();
+    h.tool(peer, 'obligation_report', {obligationId:child.id, version:'v2', outcome:'failed', summary:'第三行重复。'});
+    assert.throws(() => review(h, peer, root, child, 1));
+    assert.equal(h.read(child).state, 'delivery_pending');
+    h.finish(peer, '第三行重复。');
+    h.store.obligations.reconcile();
+    assert.equal(h.read(child).state, 'awaiting_acceptance');
+    const author = h.run(), key = randomUUID();
+    await assert.rejects(h.store.obligations.decide(h.cid,child.id,{
+      requestId:randomUUID(),expectedRevision:h.read(child).revision,decision:'accept'
+    }));
+    assert.throws(() => h.tool(author,'obligation_deliver',{obligationId:root.id,summary:'提前结案。'}));
+    assert.throws(() => review(h, author, root, child, 2));
+    review(h, author, root, child, 1, 'accept', '按约定核实了重复。', key);
+    review(h, author, root, child, 1, 'accept', '按约定核实了重复。', key);
+    assert.throws(() => review(h, author, root, child, 1, 'rework', '重复执行。', key));
+    const receipts = h.read(child).reportReceipts!;
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0]!.report.outcome, 'failed');
+    assert.equal(receipts[0]!.decision?.invocationId, author);
+    assert.equal(receipts[0]!.decision?.reason, '按约定核实了重复。');
+    assert.equal(h.read(child).state, 'delivered');
+    assert.equal(h.read(root).state, 'open');
+    h.tool(author,'obligation_deliver',{obligationId:root.id,summary:'已核对，第三行重复。'});
+    h.finish(author,'已核对，第三行重复。');
+    assert.equal(h.read(root).state, 'delivered');
+  } finally { h.owner.close(); }
+});
+
+test('24.1 explicit passing requirement survives a failed report being accepted as a valid finding', () => {
+  const h=setup();
+  try {
+    const writer=h.ask(),root=h.tool(writer,'obligation_open',{goal:'仅通过可交付'});
+    h.store.requestCollaboration(writer,'verify',{targets:['claude'],content:'独立验收。',delivery:{
+      obligationId:root.id,acceptance:'通过约定检查',version:'v2',requiredOutcome:'passed'
+    }});
+    const child=h.store.obligations.list(h.cid).find(o=>o.parentId===root.id)!;
+    assert.equal(child.requiredOutcome,'passed');
+    h.finish(writer,'等待检查。');
+    const peer=h.run();
+    h.tool(peer,'obligation_report',{obligationId:child.id,version:'v2',outcome:'failed',summary:'边界样例错误。'});
+    h.finish(peer,'边界样例错误。');
+    const author=h.run();
+    review(h,author,root,child,1);
+    assert.equal(h.read(child).state,'delivered');
+    assert.equal(h.read(child).reportReceipts![0]!.report.outcome,'failed');
+    assert.throws(()=>h.tool(author,'obligation_deliver',{obligationId:root.id,summary:'检查已通过。'}));
+    assert.equal(h.read(root).delivery,undefined);
+  } finally { h.owner.close(); }
+});
+
+for (const decision of ['rework','supplement'] as const) test('24.1 a '+decision+' decision retains the original report and only the latest report can settle the delegation', () => {
+  const h = setup();
+  try {
+    const writer=h.ask(), root=h.tool(writer,'obligation_open',{goal:'核对两个日期'});
+    const child=h.delegate(writer,root);
+    h.finish(writer,'请复核。');
+    const first=h.run();
+    const submit=(run:string,summary:string)=>h.tool(run,'obligation_report',{obligationId:child.id,version:'v2',outcome:'passed',summary});
+    submit(first,'只核对了首行。');
+    h.finish(first,'只核对了首行。');
+    const author=h.run();
+    review(h,author,root,child,1,decision,'还需要末行的日期。');
+    assert.equal(h.read(root).state,'delegated');
+    assert.equal(h.read(child).state,'open');
+    h.finish(author,'已说明需要的补充。');
+    const second=h.run();
+    assert.equal(h.store.invocation(second).memberId,child.owner.memberId);
+    assert.deepEqual(h.store.obligations.context(second).map(x=>x.id),[child.id]);
+    assert.throws(()=>submit(first,'上一轮的迟回。'));
+    submit(second,'首行和末行均已核对。');
+    h.finish(second,'首行和末行均已核对。');
+    const resumed=h.run();
+    assert.throws(()=>review(h,resumed,root,child,1));
+    review(h,resumed,root,child,2);
+    const receipts=h.read(child).reportReceipts!;
+    assert.deepEqual(receipts.map(x=>[x.reportRevision,x.report.summary,x.decision?.kind]),[
+      [1,'只核对了首行。',decision],[2,'首行和末行均已核对。','accept']
+    ]);
+    assert.notEqual(receipts[0]!.returnSourceId,receipts[1]!.returnSourceId);
+    assert.equal(h.read(child).state,'delivered');
+    assert.equal(h.store.obligations.list(h.cid).filter(x=>x.parentId===root.id).length,1);
+  } finally { h.owner.close(); }
+});
+
+test('24.1 a legacy root and its delegated execution keep the frozen report contract', () => {
+  const h=setup();
+  try {
+    const {source}=h.store.send(h.cid,{requestId:randomUUID(),content:'@Codex 核对材料。'});
+    delete source.reportAcceptancePolicy;
+    h.store.visibility.put('cc_sources',source);
+    const writer=h.run(), root=h.tool(writer,'obligation_open',{goal:'旧委托'});
+    assert.equal(h.store.contract(writer).reportAcceptancePolicy,undefined);
+    const child=h.delegate(writer,root);
+    h.finish(writer,'已委托。');
+    const peer=h.run();
+    h.tool(peer,'obligation_report',{obligationId:child.id,version:'v2',outcome:'passed',summary:'已核对。'});
+    h.finish(peer,'已核对。');
+    assert.equal(h.read(child).state,'delivered');
+    assert.equal(h.read(child).reportReceipts,undefined);
+    const author=h.run();
+    assert(!runtimeTools(h.store.contract(author)).some(t=>t.name==='obligation_review_report'));
+    h.tool(author,'obligation_deliver',{obligationId:root.id,summary:'已交付旧委托。'});
+    h.finish(author,'已交付旧委托。');
+    assert.equal(h.read(root).state,'delivered');
+  } finally { h.owner.close(); }
+});
+
 test('two members retain root ownership, submit the fixed version, wake once and deliver to user', async () => {
   const h = setup();
   try {
@@ -50,10 +171,11 @@ test('two members retain root ownership, submit the fixed version, wake once and
     assert.throws(()=>h.tool(reviewer,'obligation_report',{obligationId:child.id,version:'v3',outcome:'passed',summary:'同名版本'}));
     h.tool(reviewer,'obligation_report',{obligationId:child.id,version:'v2',outcome:'passed',summary:'原材料一致。'});
     h.finish(reviewer,'已回报。'); h.store.obligations.reconcile(); h.store.obligations.reconcile();
-    assert.equal(h.read(child).state,'delivered'); assert.equal(h.read(root).state,'open');
+    assert.equal(h.read(child).state,'awaiting_acceptance'); assert.equal(h.read(root).state,'open');
     assert.equal(h.store.detail(h.cid).sources.filter(s=>s.kind==='job_result').length,1);
     const author = h.run();
     assert.equal(h.store.invocation(author).memberId,'codex');
+    review(h,author,root,child,1);
     h.tool(author,'obligation_deliver',{obligationId:root.id,summary:'两份材料一致。'});
     h.finish(author,'两份材料一致。');
     assert.equal(h.read(root).state,'awaiting_acceptance');
@@ -159,7 +281,7 @@ test('a formal task handoff changes only the authority of the root and the new o
   } finally { h.owner.close(); }
 });
 
-test('project reporting needs matching test and independent reads; a change outside the read list invalidates final delivery',async()=>{
+for (const exitCode of [0,1]) test('project report acceptance preserves independent reads, the actual test result and the final version; exitCode='+exitCode,async()=>{
   const rootDir=mkdtempSync(join(tmpdir(),'obligation-version-')), project=join(rootDir,'work'); mkdirSync(project);
   const h=setup(join(rootDir,'db','s.sqlite'),project);
   try {
@@ -174,16 +296,44 @@ test('project reporting needs matching test and independent reads; a change outs
     // Isolate native execution. This test exercises database proofs and the real manifest reader on disk.
     h.store.recordEvidence(writer,{kind:'tool',detail:{origin:'project_author_test',name:'project_npm_test',state:'tested',treeExited:true,snapshotSha256:version,argv,exitCode:0}});
     const child=h.delegate(writer,root,version,['f.txt']); h.finish(writer,'已委托。');
-    const reviewer=h.run(),args={obligationId:child.id,version,outcome:'passed',summary:'已通过'};
+    const reviewer=h.run(),args={obligationId:child.id,version,outcome:exitCode===0?'passed':'failed',summary:exitCode===0?'当前快照通过测试。':'当前快照未通过测试。'};
     assert.throws(()=>h.tool(reviewer,'obligation_report',args));
     await h.store.projectReviews.read(reviewer,{path:'f.txt'},'read',new AbortController().signal);
-    const proof={origin:'project_review',name:'project_review_test',state:'tested',treeExited:true,snapshotSha256:version,argv,exitCode:0};
+    const proof={origin:'project_review',name:'project_review_test',state:'tested',treeExited:true,snapshotSha256:version,argv,exitCode};
     h.store.recordEvidence(reviewer,{kind:'tool',detail:{...proof,argv:['true']}});
     assert.throws(()=>h.tool(reviewer,'obligation_report',args));
     h.store.recordEvidence(reviewer,{kind:'tool',detail:proof});
+    assert.throws(()=>h.tool(reviewer,'obligation_report',{...args,outcome:exitCode===0?'failed':'passed'}));
     h.tool(reviewer,'obligation_report',args);
     h.store.recordEvidence(reviewer,{kind:'tool',detail:{origin:'project_review',state:'checked',...await h.store.projectReviews.check(h.cid,reviewer)}});
-    h.finish(reviewer,'已回报。'); const author=h.run();
+    h.finish(reviewer,'已回报。');
+    let author=h.run(), reportRevision=1;
+    if (exitCode===0) {
+      review(h,author,root,child,1,'rework','用相同快照再验证一次，单独提交本次测试回执。');
+      h.finish(author,'已交还原核对人。');
+      const retry=h.run(), scope=h.store.contract(retry).projectReview;
+      assert.deepEqual(scope?.paths,['f.txt']);
+      const oldTest=h.read(child).reportReceipts![0]!.report.evidenceIds.at(-1)!;
+      assert.throws(()=>h.tool(retry,'obligation_report',{...args,evidenceId:oldTest}));
+      await h.store.projectReviews.read(retry,{path:'f.txt'},'read-again',new AbortController().signal);
+      assert.throws(()=>h.tool(retry,'obligation_report',args));
+      h.store.recordEvidence(retry,{kind:'tool',detail:proof});
+      assert.throws(()=>h.tool(retry,'obligation_report',{...args,evidenceId:oldTest}));
+      h.tool(retry,'obligation_report',args);
+      h.store.recordEvidence(retry,{kind:'tool',detail:{origin:'project_review',state:'checked',...await h.store.projectReviews.check(h.cid,retry)}});
+      h.finish(retry,'已重新验证。');
+      author=h.run(); reportRevision=2;
+    }
+    review(h,author,root,child,reportRevision);
+    assert.equal(h.read(child).state,'delivered');
+    const recorded=h.read(child).reportReceipts!.at(-1)!;
+    assert.equal(recorded.report.authority,'project_test');
+    assert.equal(recorded.report.outcome,args.outcome);
+    if (exitCode!==0) {
+      assert.throws(()=>h.tool(author,'obligation_deliver',{obligationId:root.id,summary:'项目已通过验收。'}));
+      assert.equal(h.read(root).delivery,undefined);
+      return;
+    }
     h.tool(author,'obligation_deliver',{obligationId:root.id,summary:'已通过。'});
     await h.store.obligations.verifyDelivery(author);
     writeFileSync(join(project,'new.txt'),'v3');
@@ -216,6 +366,7 @@ test('after restart a committed returned result is consumed once, and the owner 
     store.obligations.reconcile(); store.obligations.reconcile(); const follow=store.admitNext()!.invocations[0]!;
     assert.equal(store.contract(follow.id).primarySourceId,delivery); assert.equal(store.detail(h.cid).sources.filter(s=>s.kind==='job_result').length,1);
     store.startInvocation(follow.id); store.recordEvidence(follow.id,{kind:'accepted',detail:{}});
+    store.obligations.tool(follow.id,'obligation_review_report',{obligationId:root.id,childId:sub.id,reportRevision:1,decision:'accept',reason:'证据已核对。'},'accept-report');
     const t=store.tasks.getTask(root.taskId!); assert.equal(t.executionRef?.invocationId,follow.id);
     const handoff=store.tasks.handoff(t.id,{requestId:'new-shift',expectedRevision:t.revision,expectedOwnerRevision:t.ownerRevision,targetMemberId:'claude',reason:'接班交付'},follow.id);
     assert.equal(handoff.handoff.state,'waiting');
@@ -257,6 +408,7 @@ test('the returning author can recover from task_update done and deliver in the 
     h.tool(reviewer,'obligation_report',{obligationId:child.id,version:'v2',outcome:'passed',summary:'独立核验通过'});
     h.finish(reviewer,'已回报。'); const returned=h.run();
     assert.equal(h.store.obligations.context(returned)[0]!.id,root.id);
+    review(h,returned,root,child,1);
     const t=h.store.tasks.getTask(root.taskId!), args={taskId:t.id,status:'done',expectedRevision:t.revision,expectedOwnerRevision:t.ownerRevision};
     assert.throws(()=>h.store.tasks.tool(returned,'task_update',args,'close-task'),/obligation_deliver/);
     assert.throws(()=>h.store.tasks.tool(returned,'task_update',{...args,obligationId:root.id},'spoof'));

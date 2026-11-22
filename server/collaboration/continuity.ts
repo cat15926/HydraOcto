@@ -19,6 +19,7 @@ export function sessionFingerprint(contract: ExecutionContractSnapshot, identity
     ...(contract.itemEvidenceField && {itemEvidenceField:contract.itemEvidenceField}),
     ...(contract.finalTextPolicy && {finalTextPolicy:contract.finalTextPolicy}),
     ...(contract.collectionOwnerPolicy && {collectionOwnerPolicy:contract.collectionOwnerPolicy}),
+    ...(contract.reportAcceptancePolicy && {reportAcceptancePolicy:contract.reportAcceptancePolicy}),
     ...(contract.deliveryEvidencePolicy && {deliveryEvidencePolicy:contract.deliveryEvidencePolicy}),
     ...(contract.packageReplyReceipt && {packageReplyReceipt:true}),
     ...(contract.roomRuleTurn && {roomRuleTurn:contract.roomRuleTurn}),

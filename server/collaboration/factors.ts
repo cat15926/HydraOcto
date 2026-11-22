@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AcceptanceEvidence, CollaborationInvocation, ConversationMessage, MessageVisibility, RoomMemberInstance, SourceWork } from '../../shared/collaboration.js';
-import type { FactorKind, FactorNoteInput, FactorRef, FactorView, IssueFactorInput } from '../../shared/factors.js';
+import type { FactorKind, FactorNoteInput, FactorRef, FactorView, IssueFactorInput, OwnerRoomMaterial } from '../../shared/factors.js';
 import type { Obligation } from '../../shared/obligations.js';
 import { AppError, now } from '../store.js';
 import type { CollaborationStore } from './store.js';
@@ -68,7 +68,7 @@ type Stored = Omit<FactorView,'sequence'|'parentIds'> & {
   memberId?: string;
 };
 type Draft = Pick<Stored,'roomId'|'kind'|'issuer'|'content'|'audience'> & Partial<Pick<Stored,'memberId'|'obligationRef'|'expressionOptions'>>;
-type Role = 'public' | 'member' | 'writing' | 'operator';
+type Role = 'public' | 'member' | 'writing' | 'operator' | 'owner';
 function invalid(message: string): never { throw new AppError(400,message,'invalid_factor'); }
 function denied(): never { throw new AppError(404,'资料不存在或已不可用。','factor_unavailable'); }
 function checked(s: unknown, max: number) {
@@ -259,7 +259,7 @@ export class FactorService {
     for (const ref of source.excerptRefs ?? []) insert.run(factorId, 'message', ref.messageId, ref.revision);
   }
 
-  private project(cid: string, role: Role, actor?: RoomMemberInstance, cutoff = this.cutoff(cid), personal = false): FactorView[] {
+  private project(cid: string, role: Role, actor?: RoomMemberInstance, cutoff = this.cutoff(cid), personal = false): (FactorView & { revoked?: boolean; sourceUnavailable?: boolean })[] {
     if (!this.enabled(cid)) return [];
     if (actor) this.member(cid,actor);
     const rows = this.db.prepare(`WITH RECURSIVE stale(id) AS (
@@ -270,14 +270,15 @@ export class FactorService {
         ((i.kind='source' AND (s.id IS NULL OR json_extract(s.value,'$.withdrawnAt') IS NOT NULL OR json_extract(s.value,'$.revision')!=i.revision)) OR
          (i.kind='message' AND (m.id IS NULL OR json_extract(m.value,'$.deletedAt') IS NOT NULL OR coalesce(json_extract(m.value,'$.revision'),1)!=i.revision)))
       UNION SELECT p.child FROM cc_factor_parents p JOIN stale ON stale.id=p.parent JOIN cc_factors f ON f.id=p.child WHERE f.ref_kind='room-record'
-    ) SELECT value FROM cc_factors WHERE room=? AND sequence<=? AND revoked=0 AND id NOT IN (SELECT id FROM stale)` +
+    ) SELECT value, revoked, id IN (SELECT id FROM stale) AS stale FROM cc_factors WHERE room=? AND sequence<=?` +
+      (role === 'owner' ? '' : ' AND revoked=0 AND id NOT IN (SELECT id FROM stale)') +
       (personal ? " AND ref_kind='room-record'" : '') + " ORDER BY sequence").all(cid,cutoff,cid,cutoff);
-    const selected: Stored[] = [];
+    const selected: (Stored & { revoked?: boolean; sourceUnavailable?: boolean })[] = [];
     for (const r of rows) {
       const f = JSON.parse(String(r.value)) as Stored;
       if (role === 'operator') {
         if (f.kind !== 'observation' && f.kind !== 'expression') continue;
-      } else if (f.audience !== 'room') {
+      } else if (role !== 'owner' && f.audience !== 'room') {
         if (!actor || !f.audience.includes(actor.id) || (role==='writing' && f.kind!=='expression')) continue;
       }
       if (personal && !personalKinds.has(f.kind)) continue;
@@ -299,17 +300,24 @@ export class FactorService {
         if (!this.store.visibility.visible(m,actor?.memberId) || (m.revision ?? 1)!==f.sourceRef.version) continue;
         if (role === 'public' && privateScope(this.store.visibility.messageScope(m))) continue;
       }
-      selected.push(f);
+      selected.push(role === 'owner' ? { ...f, revoked: Boolean(r.revoked), sourceUnavailable: Boolean(r.stale) } : f);
     }
     const ids = new Set(selected.map(f=>f.id));
     const parents = this.db.prepare('SELECT parent FROM cc_factor_parents WHERE child=? ORDER BY rowid');
     return selected.map((f,idx) => {
       const {audience, ...view} = f;
       return {...view, sequence:idx+1,
-        parentIds: parents.all(f.id).map(r=>String(r.parent)).filter(id=>ids.has(id))};
+        parentIds: role === 'owner' ? [] : parents.all(f.id).map(r=>String(r.parent)).filter(id=>ids.has(id))};
     });
   }
   list(cid: string, actor?: RoomMemberInstance) { return this.project(cid,actor?'member':'public',actor); }
+  ownerMaterials(cid: string): OwnerRoomMaterial[] {
+    return this.project(cid, 'owner', undefined, this.cutoff(cid), true).flatMap(f => {
+      if (f.kind !== 'observation' && f.kind !== 'expression' && f.kind !== 'note') return [];
+      return [{ id: f.id, kind: f.kind, memberId: f.memberId, content: f.content,
+        expressionOptions: f.expressionOptions, createdAt: f.createdAt, revoked: !!f.revoked, sourceUnavailable: !!f.sourceUnavailable }];
+    });
+  }
   operatorList(cid: string) {
     const lookup=this.db.prepare('SELECT scope FROM cc_disclosure_audiences WHERE factor_id=?');
     return this.project(cid,'operator',undefined,this.cutoff(cid),true).map(f=>{

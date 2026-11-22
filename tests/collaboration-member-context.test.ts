@@ -200,6 +200,7 @@ test('holding approved wording never takes over normal requests, tracked delegat
     store.obligations.tool(peer,'obligation_report',{obligationId:child.id,version:'v2',outcome:'passed',summary:'核对通过。'},'report');
     finish(peer,'核对通过。');
     const back = begin();
+    store.obligations.tool(back,'obligation_review_report',{obligationId:task.id,childId:child.id,reportRevision:1,decision:'accept',reason:'核对报告完整。'},'review');
     store.obligations.tool(back,'obligation_deliver',{obligationId:task.id,summary:'已完成。'},'deliver');
     finish(back,'已完成。');
 

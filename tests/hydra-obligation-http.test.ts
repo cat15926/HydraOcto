@@ -37,10 +37,12 @@ test('A+B：自然委托 → 验证子责 → 主责一次交付 → 用户按�
    if(step===2){assert.equal(r.member.id,'codex');const c=(await tool('obligation_list',{})).obligations[0];assert.equal(c.parentId,root);
      await tool('obligation_report',{obligationId:c.id,outcome:'passed',version:'v2',summary:'两个日期一致。'});return '第二版日期一致。';}
    assert.equal(step,3);assert.equal(r.member.id,'claude');
+   const [report] = (await tool('obligation_list',{})).receipts;
+   await tool('obligation_review_report',{obligationId:root,childId:report.childId,reportRevision:1,decision:'accept',reason:'日期覆盖了两份材料。'});
    await tool('obligation_deliver',{obligationId:root,summary:'第二版日期已核对。'});return '第二版日期已核对。';
  });
  try{await h.send('@Claude 核对样稿第二版的日期，请同伴验证后交我验收。');
-   const d=await h.wait(d=>d.obligations?.some(o=>o.state==='awaiting_acceptance')??false);
+   const d=await h.wait(d=>d.obligations?.some(o=>!o.parentId&&o.state==='awaiting_acceptance')??false);
    const rootRow=d.obligations!.find(o=>o.id===root)!;assert.ok(rootRow.delivery?.messageId);
    assert.deepEqual(h.calls,['claude','codex','claude']);const p=h.path+'/obligations/'+root+'/accept';
    assert.equal((await h.post(p,{requestId:crypto.randomUUID(),expectedRevision:rootRow.revision-1})).status,409);
@@ -89,6 +91,8 @@ test('A+B：实机原话要求负责人汇报，成员自选人工验收仍在�
       await call('obligation_report',{obligationId:sub.id,version:'v2',outcome:'passed',summary:'已独立核验。'});
       return '已回报。';
     }
+    const [report] = (await call('obligation_list',{})).receipts;
+    await call('obligation_review_report',{obligationId:root,childId:report.childId,reportRevision:1,decision:'accept',reason:'收到独立核验依据。'});
     await call('obligation_deliver',{obligationId:root,summary:'修复已通过独立核验。'}); return '修复已通过独立核验。';
   });
   try{

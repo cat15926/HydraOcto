@@ -84,7 +84,7 @@ interface RuntimeToolSpec {
   inputSchema: { type: string; properties: Record<string, unknown>; required?: readonly string[]; additionalProperties?: boolean };
 }
 
-export function runtimeTools(request: Pick<RuntimeRequest, 'externalScope' | 'roomRuleTurn' | 'coordinationPolicy' | 'collectionOwnerPolicy' | 'deliveryEvidencePolicy' | 'finalTextPolicy' | 'itemEvidenceField' | 'packageReplyReceipt' | 'handoffPolicy' | 'mayRequestPublicStatement' | 'memberContextMode' | 'statementReturn' | 'obligationPolicy' | 'continuationPolicy' | 'projectBrowser' | 'projectPreview' | 'webResearch' | 'gitDelivery' | 'toolPolicyVersion' | 'visibility' | 'projectWork' | 'mayProposeProject' | 'projectReview' | 'mayRequestProjectReview' | 'mayExportProjectFile' | 'mayRunProjectNpmTest' | 'projectNpmChecks' | 'workspaceGrant'> & {member?:Pick<RuntimeRequest['member'],'carrier'>}): RuntimeToolSpec[] {
+export function runtimeTools(request: Pick<RuntimeRequest, 'externalScope' | 'roomRuleTurn' | 'coordinationPolicy' | 'collectionOwnerPolicy' | 'reportAcceptancePolicy' | 'deliveryEvidencePolicy' | 'finalTextPolicy' | 'itemEvidenceField' | 'packageReplyReceipt' | 'handoffPolicy' | 'mayRequestPublicStatement' | 'memberContextMode' | 'statementReturn' | 'obligationPolicy' | 'continuationPolicy' | 'projectBrowser' | 'projectPreview' | 'webResearch' | 'gitDelivery' | 'toolPolicyVersion' | 'visibility' | 'projectWork' | 'mayProposeProject' | 'projectReview' | 'mayRequestProjectReview' | 'mayExportProjectFile' | 'mayRunProjectNpmTest' | 'projectNpmChecks' | 'workspaceGrant'> & {member?:Pick<RuntimeRequest['member'],'carrier'>}): RuntimeToolSpec[] {
   if (request.roomRuleTurn?.kind === 'player') return gameTools('player');
   if (request.memberContextMode === 'private' || request.memberContextMode === 'writing') return memberContextTools(request.memberContextMode,request.statementReturn);
   const obligations = obligationTools(request);
@@ -114,7 +114,10 @@ export function runtimeTools(request: Pick<RuntimeRequest, 'externalScope' | 'ro
     return {
       ...t,
       description: t.description + ' For a tracked subtask, choose one target and include delivery with the parent obligation, fixed version and acceptance criteria. Its report returns to the parent owner.',
-      inputSchema: { ...t.inputSchema, properties: { ...t.inputSchema.properties, delivery: obligationDeliverySchema } },
+      inputSchema: { ...t.inputSchema, properties: { ...t.inputSchema.properties, delivery: request.reportAcceptancePolicy ? {
+        ...obligationDeliverySchema, properties: {...obligationDeliverySchema.properties,
+          requiredOutcome:{type:'string',enum:['passed'],description:'Set when final delivery requires the tested version to pass. Omit when the assignment is to report findings, including a negative result.'}}
+      } : obligationDeliverySchema } },
     };
   }), ...obligations, ...memberContextTools(request.memberContextMode)];
   if (request.coordinationPolicy === 'decision-material-v1' && request.toolPolicyVersion === 'cross-action-v1' && !request.visibility && !request.projectWork) {

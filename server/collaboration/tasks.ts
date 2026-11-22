@@ -207,6 +207,9 @@ export class OrdinaryTaskService {
           executionRef: structuredClone(t.executionRef), sourceId: '', sourceRevision: 1, sourceDigest: '', state: 'waiting', reason: text(input.reason, '交接说明', 2000), revision: 1, stopRequested: actor.kind === 'user' && input.stopCurrent === true, createdAt: now(), updatedAt: now() };
         const root=this.rows<Obligation>('cc_obligations','WHERE conversation_id=?',[t.conversationId])
           .find(o=>o.taskId===t.id && !o.parentId && !['delivered','cancelled'].includes(o.state));
+        if (root?.reportAcceptancePolicy && this.rows<Obligation>('cc_obligations','WHERE conversation_id=?',[t.conversationId])
+          .some(child => child.parentId === root.id && child.state === 'awaiting_acceptance'))
+          fail('请先验收待处理的子报告，再整体交班。');
         if(root?.externalOperation && root.externalOperation.stage!=='recorded') fail('原负责人仍需核实外部操作，暂时无法交班。');
         const policy = actor.kind === 'agent' && this.port.contract(actor.invocationId).handoffPolicy;
         if (actor.kind === 'agent' && (policy === 'consent-v1' || policy === 'consent-v2')) {

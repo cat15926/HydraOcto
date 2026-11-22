@@ -8,6 +8,7 @@ export interface ObligationDelegation {
   obligationId: string;
   version: string;
   acceptance: string;
+  requiredOutcome?: 'passed';
 }
 export interface ObligationReport {
   outcome: 'passed' | 'failed' | 'blocked';
@@ -16,6 +17,15 @@ export interface ObligationReport {
   invocationId: string;
   evidenceIds: string[];
   authority: 'member' | 'project_test';
+  submittedAt?: string;
+}
+export interface ObligationReportReceipt {
+  reportRevision: number;
+  report: ObligationReport;
+  submittedAt: string;
+  returnSourceId: string;
+  deliveredAt?: string;
+  decision?: {kind:'accept'|'supplement'|'rework'; reason:string; invocationId:string; decidedAt:string};
 }
 export interface ObligationWait {
   kind?: 'event' | 'timer';
@@ -66,6 +76,11 @@ export interface Obligation {
   projectReview?: true;
   testArgv?: string[];
   report?: ObligationReport;
+  reportAcceptancePolicy?: 'owner-review-v1';
+  reportReceipts?: ObligationReportReceipt[];
+  /** Source of the current report edition, including the exact project review grant on rework. */
+  reportSourceId?: string;
+  requiredOutcome?: 'passed';
   wait?: ObligationWait;
   waitCount?: number;
   activeGroupId?: string;
