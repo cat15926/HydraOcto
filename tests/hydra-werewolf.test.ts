@@ -72,7 +72,7 @@ test('Frozen room authorizations protect old sources, collector, public projecti
   const store=new CollaborationStore(owner),template=store.members().find(m=>m.id==='claude')!;
   for(const id of ids)store.saveMember({...template,id,name:id});
   const cid=store.create({title:'标准局',memberIds:['claude',...ids],defaultMemberId:'claude',requestId:randomUUID()}).conversation.id;
-  const post=()=>store.send(cid,{requestId:randomUUID(),content:'请本房十二位参赛成员完成标准局。'});
+  const post=()=>store.send(cid,{requestId:randomUUID(),content:'请主持本房十二位参赛成员的标准狼人杀。'});
   const start=()=>{const r=store.admitNext()?.invocations;assert(r?.length);for(const i of r){store.startInvocation(i.id);store.recordEvidence(i.id,{kind:'accepted',detail:{}});}return r;};
   const end=(id:string,text='已登记')=>{store.recordEvidence(id,{kind:'process_exit',detail:{confirmed:true}});store.finish(id,'succeeded',text);};
   const tools=(c:ExecutionContractSnapshot)=>runtimeTools(c).map(t=>t.name);
@@ -139,7 +139,7 @@ test('Frozen room authorizations protect old sources, collector, public projecti
   assert.equal(entry.invocation,retry.id);assert.deepEqual(entry.previousInvocations,[s.id]);
   assert.equal(store.invocation(s.id).status,'failed');
   const responsibility=store.obligations.list(cid)[0]!;
-  responsibility.groupCount=32;
+  responsibility.groupCount=store.roomRules.collection(root.id,cid,host.memberId)!.maxCollections;
   store.db.prepare('UPDATE cc_obligations SET value=? WHERE id=?').run(JSON.stringify(responsibility),root.id);
   const dayTargets=final.players.filter(s=>s.alive).map(s=>s.memberId);
   assert.throws(()=>store.cooperation.createGroup(cid,{requestId:randomUUID(),question:'获取白天意见',obligationId:root.id,targets:dayTargets},judge.id));
@@ -155,10 +155,10 @@ test('A pending legacy host source and its later player invitations retain the p
   const store=new CollaborationStore(db),template=store.members().find(m=>m.id==='claude')!;
   for(const id of ids)store.saveMember({...template,id,name:id});
   const room=store.create({title:'原会话',memberIds:['claude',...ids],defaultMemberId:'claude',requestId:randomUUID()}).conversation;
-  store.send(room.id,{requestId:randomUUID(),content:'原有十二人局'});
+  store.send(room.id,{requestId:randomUUID(),content:'请主持原有十二人狼人杀局'});
   const source=JSON.parse(String(store.db.prepare('select value from cc_sources limit 1').get()!.value));
   assert.equal(source.roomRuleTurn.requestPolicy,'claude-header-v1');
-  delete source.roomRuleTurn.requestPolicy;delete source.roomRuleTurn.publicationPolicy;
+  delete source.roomRuleTurn.requestPolicy;delete source.roomRuleTurn.publicationPolicy;delete source.roomRuleTurn.speechPolicy;
   store.db.prepare('update cc_sources set value=? where id=?').run(JSON.stringify(source),source.id);
   const host=store.admitNext()!.invocations[0]!;
   assert.deepEqual(store.contract(host.id).roomRuleTurn,{kind:'host'});
@@ -202,7 +202,7 @@ test('A released player who only read must return one failure and be re-invited 
    store.recordEvidence(id,{kind:'process_exit',detail:{confirmed:true,code:success?0:143}});
    store.finish(id,success?'succeeded':'failed',success?'完成':'原生进程超时');
   };
-  store.send(cid,{requestId:randomUUID(),content:'请本房十二位参赛成员完成标准局。'});
+  store.send(cid,{requestId:randomUUID(),content:'请主持本房十二位参赛成员的标准狼人杀。'});
   const host=start()[0]!,root=(store.obligations.tool(host.id,'obligation_open',{goal:'完成本局'},'open') as {obligation:Obligation}).obligation;
   store.werewolf.tool(host.id,'game_open',{obligationId:root.id});
   const invite=(id:string,targets:string[])=>{
@@ -258,7 +258,7 @@ for(const mode of ['root','legacy','other-task','cancelled','user-acceptance'] a
   const store=new CollaborationStore(db),template=store.members().find(m=>m.id==='claude')!;
   for(const id of ids)store.saveMember({...template,id,name:id});
   const room=store.create({title:'房间归属',memberIds:['claude',...ids],defaultMemberId:'claude',requestId:randomUUID()}).conversation.id;
-  const source=store.send(room,{requestId:randomUUID(),content:mode==='user-acceptance'?'请主持本局，最后交我验收。':'请主持本局并向我交付'}).source;
+  const source=store.send(room,{requestId:randomUUID(),content:mode==='user-acceptance'?'请主持本局狼人杀，最后交我验收。':'请主持本局狼人杀并向我交付'}).source;
   if(mode==='legacy'){
    assert(source.roomRuleTurn?.kind==='host');delete source.roomRuleTurn.publicationPolicy;
    store.visibility.put('cc_sources',source);
@@ -328,4 +328,115 @@ for(const mode of ['root','legacy','other-task','cancelled','user-acceptance'] a
   assert.equal(pub[0]?.id,o().delivery?.messageId);assert.equal(pub[0]?.content,body);
   assert.equal(store.response(resumed.responseId).content,body);
  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+for(const late of [false,true])test('meeting isolation, signed actions and sequential speech with '+(late?'a late action receipt':'on-time receipts'),()=>{
+ const db=new Store(':memory:');
+ try{
+  let deadlineClock:number|undefined;
+  const s=new CollaborationStore(db,{clock:()=>deadlineClock ?? Date.now()}),template=s.members().find(m=>m.id==='claude')!;
+  for(const id of ids)s.saveMember({...template,id,name:id,publicStyle:'用反问检验证据'});
+  const cid=s.create({title:'同一团队',memberIds:['claude',...ids],defaultMemberId:'claude',requestId:'room'}).conversation.id;
+  const start=()=>{const runs=s.admitNext()!.invocations;for(const run of runs){s.startInvocation(run.id);s.recordEvidence(run.id,{kind:'accepted',detail:{}});}return runs;};
+  const end=(id:string,text='完成')=>{s.recordEvidence(id,{kind:'process_exit',detail:{confirmed:true}});s.finish(id,'succeeded',text);};
+  s.send(cid,{requestId:'meeting',content:'请主持今天的研发周会'});const meeting=start()[0]!;
+  assert(!runtimeTools(s.contract(meeting.id)).some(t=>t.name.startsWith('game_')));end(meeting.id);
+  s.send(cid,{requestId:'play',content:'请主持一局狼人杀'});let host=start()[0]!;
+  const root=s.obligations.tool(host.id,'obligation_open',{goal:'主持到终局'},'open').obligation.id;
+  const read=()=>s.werewolf.tool(host.id,'game_read',{obligationId:root});
+  const game=()=>s.werewolf.get(root,cid)!;
+  const invite=(targets:string[])=>s.cooperation.createGroup(cid,{requestId:randomUUID(),question:'请依据现有公开发言回应',targets,obligationId:root},host.id);
+  s.werewolf.tool(host.id,'game_open',{obligationId:root});
+  for(let epoch=1;epoch<=2;epoch++){
+   const actionGroup=invite(read().missing).group;end(host.id);
+   const players=start();
+   for(const run of players){
+    const seat=game().players.find(p=>p.memberId===run.memberId)!;
+    const target=game().players.find(p=>p.alive && p.memberId!==seat.memberId && p.role!=='wolf')!.memberId;
+    s.werewolf.tool(run.id,'game_act',epoch===2?{epoch,stance:'suspect',target}:['wolf','seer'].includes(seat.role)?{epoch,target}:{epoch});
+    if(late && epoch===2 && run===players.at(-1)){
+     deadlineClock=Date.parse(actionGroup.deadline)+1;
+     s.cooperation.groupTick();
+     deadlineClock=undefined;
+     const expired=s.cooperation.groups(cid).find(g=>g.id===actionGroup.id)!;
+     assert.equal(expired.state,'timeout');assert.deepEqual(expired.missing,[run.memberId]);
+    }
+    end(run.id,'私密原件');
+   }
+   s.cooperation.groupTick();host=start()[0]!;
+   if(epoch===1)s.werewolf.tool(host.id,'game_settle',{obligationId:root,epoch});
+  }
+  const actions=game().actions.length;
+  let last='',speakers=0;
+  while(read().missing.length){
+   const remaining=read().missing;
+   assert.equal(read().next,'invite_one_public_speaker');
+   assert.throws(()=>s.werewolf.tool(host.id,'game_settle',{obligationId:root,epoch:2}));
+   if(remaining.length>1)assert.throws(()=>invite(remaining));
+   const speech=invite([remaining.at(-1)!]).group;
+   const allowedTime=Date.parse(speech.deadline)-Date.parse(speech.createdAt);
+   assert(allowedTime>=359_000 && allowedTime<=361_000);end(host.id);
+   const writer=start()[0]!;
+   const state=s.contract(writer.id);
+   assert(state.memberContext?.statementSourceId);assert.equal(state.roomRuleTurn,undefined);
+   assert.equal(state.memberContext.factors.length,late ? 0 : 1);
+   const prompt=s.prompt(writer.id);assert(prompt.includes('用反问检验证据') && !prompt.includes('私密原件'));
+   if(last)assert(prompt.includes(last));
+   last='第'+(++speakers)+'席：你刚才那句话，有什么证据？';end(writer.id,last);
+   s.cooperation.groupTick();host=start()[0]!;
+  }
+  assert(speakers>=10);assert.equal(game().actions.length,actions);
+  s.werewolf.tool(host.id,'game_settle',{obligationId:root,epoch:2});
+  assert.equal(game().phase,'vote');invite(read().missing);end(host.id);
+  const voter=start()[0]!;
+  assert(s.werewolf.tool(voter.id,'game_read',{}).publishedDiscussion.some((m:{content:string})=>m.content===last));
+ }finally{db.close();}
+});
+
+for(const repair of [true,false])test('spectator opening with a persona-only host recovers a prose reply once: '+repair,()=>{
+ const db=new Store(':memory:');
+ try{
+  const s=new CollaborationStore(db),template=s.members().find(m=>m.id==='claude')!;
+  s.saveMember({...template,name:'南枝',instructions:'语气温和，善于主持讨论。'});
+  for(const id of ids)s.saveMember({...template,id,name:id});
+  const room=s.create({title:'旁观验收',memberIds:['claude',...ids],defaultMemberId:'claude',requestId:'room'}).conversation.id;
+  const content='@南枝 组织一场常规局的狼人杀游戏，全程我不参与游戏，仅作为观众。';
+  const source=s.send(room,{requestId:'start',content}).source;
+  const start=()=>{const r=s.admitNext()!.invocations[0]!;s.startInvocation(r.id);s.recordEvidence(r.id,{kind:'accepted',detail:{}});return r;};
+  const end=(id:string,text:string)=>{s.recordEvidence(id,{kind:'process_exit',detail:{confirmed:true,code:0}});s.finish(id,'succeeded',text);};
+  const first=start();assert(s.prompt(first.id).includes('实际主持委托'));
+  const prose='请所有玩家各回一句入席。';end(first.id,prose);s.finish(first.id,'succeeded',prose);
+  assert.equal(s.cooperation.groups(room).length,0);
+  const roots=s.obligations.list(room);assert.equal(roots.length,1);const root=roots[0]!;
+  assert.equal(root.originSourceId,source.id);assert.equal(root.reminderCount,1);assert(!s.detail(room).messages.some(m=>m.content===prose));
+  const second=start();assert.equal(second.memberId,'claude');
+  assert.throws(()=>s.obligations.tool(second.id,'obligation_deliver',{obligationId:root.id,summary:'已经开局'},'deliver'),/尚未开局/);
+  assert.throws(()=>s.obligations.tool(second.id,'obligation_wait',{obligationId:root.id,kind:'event',condition:'等玩家入席',deadline:new Date(Date.now()+60_000).toISOString()},'wait'),/首轮玩家/);
+  assert.throws(()=>s.cooperation.createGroup(room,{requestId:'ungrounded',obligationId:root.id,targets:ids.slice(0,2),question:'入席？'},second.id),/game_open/);
+  if(repair){
+   s.werewolf.tool(second.id,'game_open',{obligationId:root.id});
+   const state=s.werewolf.tool(second.id,'game_read',{obligationId:root.id});
+   assert.throws(()=>s.cooperation.createGroup(room,{requestId:'partial',obligationId:root.id,targets:ids.slice(0,2),question:'请行动'},second.id),/全部首夜/);
+   assert.equal(state.epoch,1);assert.deepEqual(new Set(state.missing),new Set(ids));
+   const {group}=s.cooperation.createGroup(room,{requestId:'night',obligationId:root.id,targets:state.missing,question:'请按本席合法行动推进首夜'},second.id);
+   end(second.id,'首夜已发出');assert.equal(s.obligations.list(room)[0]!.activeGroupId,group.id);
+   assert.equal(s.detail(room).deliveries.filter(d=>d.sourceId===group.sourceId).length,12);
+  }else{
+   end(second.id,prose);assert.equal(s.obligations.list(room)[0]!.state,'blocked');assert.equal(s.admitNext(),undefined);
+   assert(!s.detail(room).messages.some(m=>m.content===prose));
+  }
+  assert.equal(s.detail(room).messages.filter(m=>m.author==='user').length,1);
+ }finally{db.close();}
+});
+
+
+test('opening receipts are scoped to commissioned spectator games',()=>{
+ const db=new Store(':memory:');
+ try{
+  const s=new CollaborationStore(db);
+  const policy=(content:string,single=true)=>{const turn=s.roomRules.request(content,single);return turn?.kind==='host' && turn.openingPolicy;};
+  assert.equal(policy('@南枝 组织一场常规局的狼人杀游戏，全程我不参与游戏，仅作为观众。'),'receipt-v1');
+  for(const text of ['请先介绍旁观狼人杀的规则','我想了解如何主持一场狼人杀，我只旁观','组织一场狼人杀，但先等我确认后再开始，我会旁观','组织一场狼人杀是否需要观众？','不要开局狼人杀，我只旁观','请主持有观众的研发会议','组织一场常规局的狼人杀游戏。我只旁观，明天再开局。','组织一场常规局的狼人杀游戏，我作为观众，先把方案给我评审。','组织一场狼人杀规则讲座，我来当观众。','@南枝 组织一场狼人杀，定在明晚八点开局，我只旁观。','@南枝 组织一场狼人杀，等我发信号再开，我只旁观。','组织一场常规局的狼人杀游戏，我只旁观，等我发出开始指令。'])assert(!policy(text));
+  assert(!policy('组织一局狼人杀，我只旁观',false));
+ }finally{db.close();}
 });

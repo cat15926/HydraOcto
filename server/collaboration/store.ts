@@ -208,7 +208,8 @@ export class CollaborationStore {
       ? freezeMemberContext(this, roomMember, source, batch.factorCutoff) : undefined;
     const consumed = new Set(detail.consumptions.filter(c => c.memberId === i.memberId).map(c => c.sourceId));
     const cutoff = batch.historyCutoff ?? this.messageCursor(i.conversationId);
-    const historySnapshot = memberContext?.mode === 'private' || source.roomRuleTurn?.kind==='player' ? [] : this.visibility.history(i.conversationId, i.memberId, scopeKey(source.visibility), !source.memberContextPolicy).filter(m => (m.sequence ?? 0) <= cutoff && m.sourceId !== source.id && (m.importedOrigin || m.branchOrigin || (m.responseId ? detail.responses.some(r => r.id === m.responseId && terminal.has(r.status)) : (snapshotOrigin === 'admission' && m.author === 'user') || !!m.sourceId && consumed.has(m.sourceId) && detail.sources.some(s => s.id === m.sourceId && s.sequence < source.sequence))));
+    const publicHistory=memberContext?.statementSourceId ? this.visibility.publicHistory(i.conversationId).map(m=>({...m,content:this.visibility.scopedMessage(m).content})) : undefined;
+    const historySnapshot = memberContext?.mode === 'private' || source.roomRuleTurn?.kind==='player' ? [] : (publicHistory ?? this.visibility.history(i.conversationId, i.memberId, scopeKey(source.visibility), !source.memberContextPolicy)).filter(m => (m.sequence ?? 0) <= cutoff && m.sourceId !== source.id && (m.importedOrigin || m.branchOrigin || (m.responseId ? detail.responses.some(r => r.id === m.responseId && terminal.has(r.status)) : (snapshotOrigin === 'admission' && m.author === 'user') || !!m.sourceId && consumed.has(m.sourceId) && detail.sources.some(s => s.id === m.sourceId && s.sequence < source.sequence))));
     const historyMessageIds = historySnapshot.map(m => m.id);
     const historySourceIds = new Set(historySnapshot.flatMap(m => m.sourceId ? [m.sourceId] : []));
     const historySourceSnapshots: NonNullable<ExecutionContractSnapshot['historySourceSnapshots']> = detail.sources.filter(s => historySourceIds.has(s.id)).map(s => ({
@@ -266,7 +267,15 @@ export class CollaborationStore {
     const binding = this.workbench.projectMemberBinding(memberId);
     if (source.projectCiRepair) validateCiRepair(this, source, memberId, grant);
     if (source.projectRepair) this.projectRevisions.validateRepair(source,memberId,grant);
-    if (!source.projectWork || (source.kind !== 'user' && !source.projectRepair && !source.projectCiRepair) || source.visibility?.kind === 'private' || source.excerptRefs?.length ||
+    const continuation=source.kind==='job_result' && this.db.prepare('SELECT inviter FROM cc_statement_returns WHERE continuation=?').get(source.id);
+    let resumed=false;
+    if(continuation){
+      const inviter=this.invocation(String(continuation.inviter)),original=this.visibility.primary(inviter.id);
+      resumed=inviter.id===source.parentInvocationId && inviter.conversationId===source.conversationId && inviter.memberId===memberId &&
+        !!inviter.roomMember && this.roomMembers.isCurrent(inviter.roomMember) && !original.withdrawnAt && original.kind==='user' &&
+        !!original.projectWork && original.projectGrantRevision===source.projectGrantRevision && !original.visibility;
+    }
+    if (!source.projectWork || (source.kind !== 'user' && !source.projectRepair && !source.projectCiRepair && !resumed) || source.visibility?.kind === 'private' || source.excerptRefs?.length ||
         conversation.deletedAt || conversation.archivedAt || !conversation.memberIds.includes(memberId) ||
         !grant || grant.mode !== 'project-work' || grant.conversationId !== source.conversationId ||
         !current || current.mode !== 'project-work' || current.revision !== source.projectGrantRevision ||
@@ -381,7 +390,7 @@ export class CollaborationStore {
     const effective = this.workbench.resolveMember(input);
     const account = this.get<CollaborationAccount>('cc_accounts', effective.accountId);
     if (account.auth === 'api' && !effective.model?.trim()) throw new AppError(400, 'API 认证的成员需要明确填写模型名称。');
-    const member: Member = { id: input.id, name: input.name, instructions: input.instructions, carrier: input.carrier, accountId: input.accountId, enabled: input.enabled, aliases, ...(input.accountBinding ? { accountBinding: input.accountBinding } : {}), ...(input.modelBinding ? { modelBinding: input.modelBinding } : {}), ...(input.effort ? { effort: input.effort } : {}), ...(input.model ? { model: input.model } : {}) };
+    const member: Member = { id: input.id, name: input.name, instructions: input.instructions, ...(input.publicStyle && {publicStyle:input.publicStyle}), carrier: input.carrier, accountId: input.accountId, enabled: input.enabled, aliases, ...(input.accountBinding ? { accountBinding: input.accountBinding } : {}), ...(input.modelBinding ? { modelBinding: input.modelBinding } : {}), ...(input.effort ? { effort: input.effort } : {}), ...(input.model ? { model: input.model } : {}) };
     return this.tx(() => { member.revision = (this.members().find(m => m.id === member.id)?.revision ?? 0) + 1; this.db.prepare('INSERT INTO cc_members VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,value=excluded.value').run(member.id, member.accountId, JSON.stringify(member)); this.configurationChanged(); this.cross.sweep(); return member; });
   }
   private command<T>(requestId: string, input: unknown, work: () => T): { result: T; replayed: boolean } {
@@ -482,7 +491,7 @@ export class CollaborationStore {
         let routing: RoutingDecision | undefined;
         if (visibility) routing = { id: id(), targets: visibility.memberIds, reason: input.excerptRefs?.length ? 'explicit_excerpt' : 'explicit_private', policyVersion: 'visible-routing-v2', historyCursor: this.messageCursor(conversationId), configurationRevision: this.configurationRevision() };
         if (input.publicStatementFor !== undefined) {
-          if (c.collaborationMode !== 'continuous' || c.archivedAt || c.importedFor || project || visibility || input.attachmentIds?.length ||
+          if (c.collaborationMode !== 'continuous' || c.archivedAt || c.importedFor || project || visibility && !visibility.memberIds.includes(input.publicStatementFor) || input.attachmentIds?.length ||
               input.replyTo || input.excerptRefs || input.excerptTargets || input.deliveryMode || input.resolveWhenIdle) {
             throw new AppError(400, '公开发言邀请需要在本房间单独发送。');
           }
@@ -491,7 +500,7 @@ export class CollaborationStore {
             historyCursor: this.messageCursor(c.id), configurationRevision: this.configurationRevision() };
         } else if (project && !visibility) routing = structuredClone(project.routing);
         else if (!visibility && !input.resolveWhenIdle) { try { routing = this.previewRoute(conversationId, routingContent); } catch (e) { if (!(e instanceof AppError) || e.code !== 'no_routable_member') throw e; } }
-        const source = this.addSource({ conversationId, kind: 'user', ...(input.publicStatementFor && { publicStatement: true }), content, visibility, excerptRefs: input.excerptRefs, replyTo: input.replyTo, requestedTargets: routing?.targets ?? [], depth: 0, ...(routing ? {} : { bindingState: 'unresolved' as const }) });
+        const source = this.addSource({ conversationId, kind: 'user', ...(input.publicStatementFor && { publicStatement: true }), content, routingContent, attachmentIds:input.attachmentIds, visibility, excerptRefs: input.excerptRefs, replyTo: input.replyTo, requestedTargets: routing?.targets ?? [], depth: 0, ...(routing ? {} : { bindingState: 'unresolved' as const }) });
         if (project?.work && !visibility) {
           source.projectWork = true; source.projectGrantRevision = c.workspaceGrant!.revision;
           if (requestsCiRepair(input.content)) source.allowCiRepair=true;
@@ -537,7 +546,7 @@ export class CollaborationStore {
     this.put('cc_messages',message);
     this.factors.recordMessage(message);
   }
-  private addSource(input: Pick<SourceWork, 'conversationId' | 'kind' | 'content' | 'requestedTargets' | 'depth'> & Partial<Pick<SourceWork, 'id' | 'parentInvocationId' | 'authorMemberId' | 'roomRuleTurn' | 'taskRef' | 'handoffPolicy' | 'reviewRef' | 'projectReview' | 'projectWork' | 'projectGrantRevision' | 'projectRepair' | 'projectCiRepair' | 'bindingState' | 'groupId' | 'visibility' | 'publicStatement' | 'excerptRefs' | 'replyTo' | 'crossRef' | 'actionRef'>> & {coordinationOriginSourceId?: string}): SourceWork {
+  private addSource(input: Pick<SourceWork, 'conversationId' | 'kind' | 'content' | 'requestedTargets' | 'depth'> & Partial<Pick<SourceWork, 'id' | 'routingContent' | 'attachmentIds' | 'parentInvocationId' | 'authorMemberId' | 'roomRuleTurn' | 'taskRef' | 'handoffPolicy' | 'reviewRef' | 'projectReview' | 'projectWork' | 'projectGrantRevision' | 'projectRepair' | 'projectCiRepair' | 'bindingState' | 'groupId' | 'visibility' | 'publicStatement' | 'excerptRefs' | 'replyTo' | 'crossRef' | 'actionRef'>> & {coordinationOriginSourceId?: string; statementSlot?:string; retryStatement?:string}): SourceWork {
     const conversation = this.get<Conversation>('cc_conversations', input.conversationId);
     if ((!input.requestedTargets.length && !(input.bindingState === 'unresolved' && input.kind === 'user')) || input.requestedTargets.some(t => !conversation.memberIds.includes(t))) throw new AppError(400, 'Targets must belong to this conversation.');
     const sequence = Number((this.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM cc_sources').get() as { n: number }).n);
@@ -549,7 +558,7 @@ export class CollaborationStore {
     const issuerPolicy = parent && this.contract(parent.id).handoffPolicy;
     const handoffPolicy = continuation && (!parent || issuerPolicy)
       ? input.handoffPolicy ?? (!parent || issuerPolicy === 'consent-v2' ? 'consent-v2' : 'consent-v1') : undefined;
-    const {coordinationOriginSourceId, ...sourceInput} = input;
+    const {coordinationOriginSourceId, statementSlot, retryStatement, ...sourceInput} = input;
     const origin = coordinationOriginSourceId ? this.get<SourceWork>('cc_sources', coordinationOriginSourceId) : undefined;
     if (origin && origin.conversationId !== conversation.id) throw new AppError(409, '接回来源属于其他会话。');
     const inheritsCoordination = parent
@@ -568,7 +577,7 @@ export class CollaborationStore {
         const parentTurn=parent?.conversationId===conversation.id ? this.contract(parent.id).roomRuleTurn : undefined;
         roomRuleTurn={kind:'player',gameId,epoch,...(parentTurn?.kind==='host' && parentTurn.requestPolicy && {requestPolicy:parentTurn.requestPolicy})};
       }else if(origin?.roomRuleTurn?.kind==='host')roomRuleTurn=origin.roomRuleTurn;
-      else if(input.kind==='user' && conversation.memberIds.length===13)roomRuleTurn={kind:'host',requestPolicy:'claude-header-v1',publicationPolicy:'room-root-v1'};
+      else if(input.kind==='user' && !origin)roomRuleTurn=this.roomRules.request(input.routingContent ?? input.content, input.requestedTargets.length===1 && conversation.memberIds.length===13 && !input.replyTo);
     }
     const externalMember = coordinate && input.requestedTargets.length===1 ? this.roomMembers.resolve(conversation.id,input.requestedTargets[0]!) : undefined;
     let externalScope;
@@ -593,7 +602,7 @@ export class CollaborationStore {
       ((input.kind==='user' && !!input.projectWork) || (input.kind==='job_result' && !!origin?.projectWork));
     const finalText=(grounded || publicProjectDelivery) && (!parent || this.contract(parent.id).finalTextPolicy==='registered-v1') &&
       (!origin || origin.finalTextPolicy==='registered-v1');
-    const source: SourceWork = { ...sourceInput, ...(collectForOwner && {collectionOwnerPolicy:'same-execution-v1' as const}), ...(finalText && {finalTextPolicy:'registered-v1' as const}), ...(grounded && {deliveryEvidencePolicy:'source-grounded-v1' as const}), ...(externalScope && {externalScope}), ...(roomRuleTurn && {roomRuleTurn}), ...(packageReplyReceipt && {packageReplyReceipt:true as const}), ...(coordinate && {coordinationPolicy:'decision-material-v1' as const}), handoffPolicy, ...(personal && { memberContextPolicy: 'member-context-v1' as const }), ...(continuation && {continuationPolicy: 'durable-v1' as const}), ...(instanceBound && {roomPolicy: 'instance-v1' as const}), id: input.id ?? id(), requestedTargets: [...new Set(input.requestedTargets)], bindingState: input.bindingState ?? 'bound', revision: 1, sequence, createdAt: now(), enqueuedAt: new Date(Math.max(Date.now(), ...this.rows<SourceWork>('cc_sources').slice(-1).map(s => Date.parse(s.enqueuedAt ?? s.createdAt) + 1))).toISOString(), priority: 'normal', orderRevision: 1 };
+    const source: SourceWork = { ...sourceInput, ...(collectForOwner && {collectionOwnerPolicy:'same-execution-v1' as const}), ...(finalText && {finalTextPolicy:'registered-v1' as const}), ...(grounded && {deliveryEvidencePolicy:'source-grounded-v1' as const}), ...(externalScope && {externalScope}), ...(roomRuleTurn && {roomRuleTurn}), ...(packageReplyReceipt && {packageReplyReceipt:true as const}), ...(coordinate && {coordinationPolicy:'decision-material-v1' as const}), handoffPolicy, ...(personal && { memberContextPolicy: 'member-context-v1' as const, ...((!parent || this.visibility.primary(parent.id).expressionPolicy || statementSlot) && {expressionPolicy:'invitation-v1' as const}) }), ...(continuation && {continuationPolicy: 'durable-v1' as const}), ...(instanceBound && {roomPolicy: 'instance-v1' as const}), id: input.id ?? id(), requestedTargets: [...new Set(input.requestedTargets)], bindingState: input.bindingState ?? 'bound', revision: 1, sequence, createdAt: now(), enqueuedAt: new Date(Math.max(Date.now(), ...this.rows<SourceWork>('cc_sources').slice(-1).map(s => Date.parse(s.enqueuedAt ?? s.createdAt) + 1))).toISOString(), priority: 'normal', orderRevision: 1 };
     this.db.prepare('INSERT INTO cc_sources VALUES(?,?,?,?)').run(source.id, source.conversationId, sequence, JSON.stringify(source));
     for (const memberId of source.requestedTargets) {
       const enabled = this.get<Member>('cc_members', memberId).enabled;
@@ -601,6 +610,10 @@ export class CollaborationStore {
       this.db.prepare('INSERT INTO cc_deliveries VALUES(?,?,?,?,?,?)').run(delivery.id, source.id, memberId, null, delivery.status, JSON.stringify(delivery));
     }
     this.factors.recordSource(source);
+    if(source.publicStatement && source.expressionPolicy){
+      if(retryStatement)this.factors.bindRetry(source,retryStatement);
+      else this.factors.bindStatement(source,statementSlot);
+    }
     this.cooperation.changed(source.conversationId); this.event(source.conversationId, 'source.admitted', { sourceId: source.id, kind: source.kind, targets: source.requestedTargets }); return source;
   }
   detail(conversationId: string): ConversationDetail {
@@ -693,11 +706,21 @@ export class CollaborationStore {
           if (source.withdrawnAt) continue;
           if (source.bindingState === 'unresolved') { if (busy.size || !this.cooperation.resolveUnbound(source)) break; return this.admitNext(); }
           const outstanding = detail.deliveries.filter(d => d.sourceId === source.id && ['pending', 'held'].includes(d.status)); if (!outstanding.length) continue;
-          const taskHold = this.visibility.admissionReason(source) ?? this.obligations.admissionReason(source) ?? this.actions.admissionReason(source) ?? this.tasks.admissionReason(source) ?? this.artifacts.admissionReason(source);
+          const preparation=source.publicStatement && source.expressionPolicy ? this.factors.preparationState(source.id) : undefined;
+          if(preparation===0)continue;
+          const taskHold = (preparation===-1 ? '成员的私下判断未完成，请重新邀请发言。' : !this.factors.preparationActive(source.id) ? '原发言邀请已撤回。' : undefined) ?? this.visibility.admissionReason(source) ?? this.obligations.admissionReason(source) ?? this.actions.admissionReason(source) ?? this.tasks.admissionReason(source) ?? this.artifacts.admissionReason(source);
           if (taskHold) { for (const d of outstanding) if (d.status === 'pending') { d.status = 'held'; d.holdReason = taskHold; d.revision++; this.saveDelivery(d); } continue; }
           // Bound recipients never silently fall back to a new default member.
           for (const d of outstanding) if (d.status === 'pending' && ((d.roomMember && !this.roomMembers.isCurrent(d.roomMember)) || !this.get<Member>('cc_members', d.memberId).enabled || !conversation.memberIds.includes(d.memberId))) { d.status = 'held'; d.holdReason = '成员已禁用或离开会话；需要显式恢复。'; d.revision++; this.saveDelivery(d); this.event(conversation.id, 'delivery.held', { deliveryId: d.id }); }
           for (const d of outstanding.filter(d => d.status === 'pending')) { try { this.workbench.resolveMember(this.get<Member>('cc_members', d.memberId)); } catch { d.status = 'held'; d.holdReason = '成员账户或默认模型不可用；请修正配置后重验。'; d.revision++; this.saveDelivery(d); } }
+          if(source.publicStatement && source.expressionPolicy){
+            for(const delivery of outstanding.filter(d=>d.status==='pending' && d.roomMember)){
+              try{this.factors.statementMaterials(source.id,delivery.roomMember!,this.factors.cutoff(conversation.id));}
+              catch(error){if(!(error instanceof AppError))throw error;
+                delivery.status='held';delivery.holdReason=error.message;delivery.revision++;this.saveDelivery(delivery);
+                this.event(conversation.id,'delivery.held',{deliveryId:delivery.id});}
+            }
+          }
           if (source.projectWork || source.projectReview) {
             for (const delivery of outstanding.filter(d => d.status === 'pending')) {
               try { if (source.projectReview) this.projectReviews.requireGrant(conversation.id,delivery.memberId,source.projectReview.grantRevision);
@@ -915,7 +938,8 @@ export class CollaborationStore {
     this.tx(() => {
       const i = this.invocation(invocationId);
       this.validateSessionEvent(i, event);
-      if (this.contract(i.id).roomRuleTurn?.kind === 'player') {
+      const frozen=this.contract(i.id);
+      if (frozen.roomRuleTurn?.kind === 'player' || frozen.memberContext?.statementSourceId || frozen.memberContext?.mode==='private') {
         const safe = playerEvidence(event);
         if (!safe) return;
         event = safe;
@@ -933,15 +957,17 @@ export class CollaborationStore {
       this.tasks.onInvocationChanged(i);
     });
   }
-  requestCollaboration(invocationId: string, callId: string, input: { targets: string[]; content: string; publicStatement?: boolean; projectReview?: unknown; delivery?: ObligationDelegation }, maxDepth = 8): { sourceId: string; targets: string[]; replayed: boolean } {
+  requestCollaboration(invocationId: string, callId: string, input: { targets: string[]; content: string; publicStatement?: boolean; statementTo?:string[]; projectReview?: unknown; delivery?: ObligationDelegation }, maxDepth = 8): { sourceId: string; targets: string[]; replayed: boolean } {
     checkText(callId, 'callId', 200); checkText(input.content, 'content'); this.visibility.assertTool(invocationId, 'collaboration_request');
     return this.tx(() => {
       const i = this.invocation(invocationId);
       const result = this.command(`tool:${invocationId}:${callId}`, input, () => {
         if (i.status !== 'running') throw new AppError(409, 'Callback belongs to an inactive invocation.', 'stale_callback');
         if (input.publicStatement !== undefined && typeof input.publicStatement !== 'boolean') throw new AppError(400, '发言邀请参数无效。');
+        const audience=input.statementTo===undefined ? undefined : this.visibility.audience(i.conversationId,input.statementTo);
+        if(audience && (!input.publicStatement || !audience.memberIds.includes(i.memberId) || !audience.memberIds.includes(input.targets?.[0]!)))throw new AppError(400,'限定发言的受众须包含发言者与邀请者。');
         if (input.publicStatement) {
-          if (!this.contract(i.id).mayRequestPublicStatement || i.acceptance !== 'accepted' || i.cancelRevision || input.delivery !== undefined ||
+          if (!this.contract(i.id).mayRequestPublicStatement || this.contract(i.id).projectWork && !audience || i.acceptance !== 'accepted' || i.cancelRevision || input.delivery !== undefined ||
               input.projectReview !== undefined || !Array.isArray(input.targets) || input.targets.length !== 1) throw new AppError(403, '当前执行只能从获准的公开协作单独邀请一名房间成员发言。');
           this.visibility.validateInvocation(i.id);
           this.artifacts.target(i.conversationId, input.targets[0]!);
@@ -974,7 +1000,8 @@ export class CollaborationStore {
             ...(eligible ? {revisionAuthorInvocationId:i.id} : {}),
             ...(contract.workspaceGrant.reviewMode === 'project' ? {mode:'project' as const, ...(contract.mayRunProjectNpmTest ? {npmTest:true as const} : {}), ...(contract.projectNpmChecks ? {projectNpmChecks:true as const} : {})} : {})};
         }
-        const target = this.addSource({ conversationId: i.conversationId, kind: 'a2a', ...(input.publicStatement && { publicStatement: true }), content: input.content, requestedTargets: input.targets, parentInvocationId: i.id, authorMemberId: i.memberId, depth: source.depth + 1, ...(projectReview ? {projectReview} : {}) });
+        const target = this.addSource({ conversationId: i.conversationId, kind: 'a2a', ...(input.publicStatement && { publicStatement: true }), ...(audience && {visibility:audience}), content: input.content, requestedTargets: input.targets, parentInvocationId: i.id, authorMemberId: i.memberId, depth: source.depth + 1, ...(projectReview ? {projectReview} : {}) });
+        if(audience && input.publicStatement && source.kind==='user')this.obligations.waitForStatement(i.id,target.id);
         if (input.delivery!==undefined) this.obligations.bindDelegation(i.id,target,input.delivery);
         this.addMessage({ conversationId: i.conversationId, author: 'member', memberId: i.memberId, sourceId: target.id, content: input.content });
         return { sourceId: target.id, targets: target.requestedTargets };
@@ -988,7 +1015,21 @@ export class CollaborationStore {
     this.tx(() => {
       const i = this.invocation(invocationId); const response = this.response(i.responseId);
       const contract = this.contract(i.id);
-      if (status === 'succeeded') validateMemberContext(this, contract);
+      if(!terminal.has(i.status) || recoveryId) {
+        if(status==='succeeded')validateMemberContext(this,contract);
+        if(contract.memberContext?.statementSourceId) {
+          if(status==='succeeded' && i.status!=='cancel_requested'){
+            this.visibility.validateInvocation(i.id);
+            const invitation=this.visibility.primary(i.id);
+            if(invitation.groupId) {
+              const group=this.cooperation.groups(i.conversationId).find(g=>g.id===invitation.groupId);
+              if(!group || group.state!=='collecting' || !group.contract || this.obligations.groupIssue(group) || group.sourceId!==invitation.id ||
+                Date.parse(group.deadline)<=(this.options.clock?.() ?? Date.now())) throw new AppError(409,'发言邀请已结束。');
+            }
+            if(i.acceptance!=='accepted' || i.teardown!=='confirmed' || !content.trim())throw new AppError(409,'发言缺少确认的执行回执或正文。');
+          } else content='本次发言未发布。';
+        }
+      }
       if (contract.roomRuleTurn?.kind === 'player') content = this.werewolf.result(i.id,status)!;
       // A free-form response to personal material may repeat it. Store private observations and
       // notes under their own revocable grants rather than copying them into shareable messages.
@@ -1006,7 +1047,7 @@ export class CollaborationStore {
       if (expectedRevision !== undefined && response.inputRevision !== expectedRevision) throw new AppError(409, 'Response inputs changed.', 'inputs_changed');
       if (i.status === 'cancel_requested') { status = i.teardown === 'confirmed' ? 'cancelled' : 'interrupted'; content = '用户已请求停止；实际退出证据单独记录。'; }
       const callers = new Set<string>();
-      if (status === 'failed') for (const proof of this.rows<FailureProof>('cc_failure_proofs', 'WHERE response_id=?', [response.id])) {
+      if (status === 'failed' && !contract.memberContext?.statementSourceId) for (const proof of this.rows<FailureProof>('cc_failure_proofs', 'WHERE response_id=?', [response.id])) {
         const source = this.get<SourceWork>('cc_sources', proof.sourceId); const caller = this.invocation(proof.callerInvocationId);
         const receipt = this.rows<Consumption>('cc_consumptions', 'WHERE source_id=? AND response_id=?', [source.id, response.id])[0];
         const delivery = receipt && this.get<Delivery>('cc_deliveries', receipt.deliveryId);
@@ -1016,7 +1057,8 @@ export class CollaborationStore {
       const rejectedItemReply=status==='succeeded' && !!contract.itemEvidenceField && this.obligations.rejectedItemReply(i,content);
       // A rejected direct answer can open the first commitment just before termination.
       // Preserve its actual task fence so the existing release path frees it for correction.
-      if(rejectedItemReply)i.taskBindings=this.invocation(i.id).taskBindings;
+      const unfinishedOpening=status==='succeeded' && !recoveryId ? this.obligations.unfinishedOpening(i) : undefined;
+      if(rejectedItemReply || unfinishedOpening)i.taskBindings=this.invocation(i.id).taskBindings;
       i.status = status; i.finishedAt = now(); if (status !== 'succeeded') i.error = content; else delete i.error;
       if (status === 'interrupted') { i.interruptionCause ??= (i.cancelRevision ?? 0) > 0 ? 'user_cancel' : interruptionCause ?? 'service_stop'; i.recoveryState = 'pending'; }
       if (recoveryId) { i.recoveryState = 'resolved'; i.resolutionId = recoveryId; }
@@ -1026,6 +1068,7 @@ export class CollaborationStore {
         // Keep the original replay identity without introducing the closing prose into room history.
         response.carrierContentDigest=hash(content);content=pendingPublicText;
       }
+      if(unfinishedOpening) { response.carrierContentDigest=hash(content);content=unfinishedOpening; }
       if(rejectedItemReply) {
         response.carrierContentDigest=hash(content);content='成员的证据表待修正，可在原委托查看进度。';
       }
@@ -1035,6 +1078,10 @@ export class CollaborationStore {
         if (!message) throw new AppError(409, '恢复结果缺少原回复记录。', 'recovery_message_missing');
         message.content = content; message.revision = (message.revision ?? 1) + 1; this.put('cc_messages', message); this.factors.recordMessage(message);
       } else this.addMessage({ conversationId: i.conversationId, author: 'member', memberId: i.memberId, responseId: response.id, content });
+      if(contract.memberContext?.statementSourceId && status==='succeeded') {
+        const message=this.db.prepare('SELECT id FROM cc_messages WHERE response_id=?').get(response.id)!;
+        this.factors.publishStatement(contract.memberContext.statementSourceId,String(message.id));
+      }
       const batch = this.get<DispatchBatch>('cc_batches', i.batchId); const source = this.get<SourceWork>('cc_sources', batch.sourceId);
       if (callers.size) this.addSource({ id: response.id, conversationId: i.conversationId, kind: 'a2a_failure', parentInvocationId: i.id, content: `成员 ${i.memberId} 的执行失败：${content}`, requestedTargets: [...callers], authorMemberId: i.memberId, depth: source.depth + 1 });
       if (status === 'succeeded' && !this.obligations.isBoundSource(source.id) && !source.projectReview && !source.projectRepair && !source.actionRef && !privateScope(this.contract(i.id).visibility)) {
@@ -1050,6 +1097,50 @@ export class CollaborationStore {
         if (mentions.length && i.roomMember) this.event(i.conversationId, 'routing.text_suppressed', {invocationId, reason:'structured_requests_only'});
         else if (mentions.length && (batch.mode === 'parallel' || source.groupId)) this.event(i.conversationId, 'routing.text_suppressed', { invocationId, reason: 'parallel_batch' });
         else if (mentions.length && source.depth < maxDepth) this.addSource({ conversationId: i.conversationId, kind: 'mention', content, requestedTargets: mentions, parentInvocationId: i.id, authorMemberId: i.memberId, depth: source.depth + 1 });
+      }
+      if(i.roomMember && contract.memberContext?.mode==='private')this.factors.finishPreparation(source.id,i.roomMember,
+        status==='succeeded' && i.acceptance==='accepted' && i.teardown==='confirmed' && !i.cancelRevision);
+      if(contract.memberContext?.statementSourceId && !source.groupId && !source.withdrawnAt && i.roomMember){
+        const caller=source.parentInvocationId ? this.invocation(source.parentInvocationId) : undefined;
+        const callerCurrent=!caller || !!caller.roomMember && this.roomMembers.isCurrent(caller.roomMember);
+        if(callerCurrent && status==='failed' && i.teardown==='confirmed' && !i.cancelRevision && this.factors.mayRetry(source.id,i.roomMember)){
+          this.addSource({conversationId:i.conversationId,kind:source.kind,content:source.content,publicStatement:true,
+            retryStatement:source.id,requestedTargets:[i.memberId],parentInvocationId:source.parentInvocationId,
+            authorMemberId:source.authorMemberId,visibility:source.visibility,depth:source.depth});
+        }else if(callerCurrent && caller && (status==='succeeded' || status==='failed')){
+          const restricted=privateScope(source.visibility);
+          const callback=this.addSource({conversationId:i.conversationId,kind:'job_result',requestedTargets:[caller.memberId],
+            parentInvocationId:i.id,authorMemberId:i.memberId,visibility:restricted?this.visibility.audience(i.conversationId,[caller.memberId]):undefined,depth:source.depth+1,
+            content:status==='succeeded'?'受邀成员已发表以下原文。请据此继续原委托。\n'+content:'本次邀请未能发布发言。请核对资料授权和执行状态。'});
+          const original=this.visibility.primary(caller.id);
+          if(restricted && status==='failed'){
+            const wait=this.obligations.statementContinuation(caller.id,source.id);
+            if(wait)this.obligations.settleStatementWait(wait);
+          }
+          if(restricted && status==='succeeded' && original.kind==='user' && !original.visibility && !original.publicStatement)
+            this.db.prepare('INSERT INTO cc_statement_returns(callback,inviter) VALUES(?,?)').run(callback.id,caller.id);
+        }
+      }
+      if(contract.memberContext?.statementReturn && i.teardown==='confirmed'){
+        const binding=this.factors.statementReturn(source.id);
+        if(binding && !binding.continuation){
+          const inviter=this.invocation(String(binding.inviter)),original=this.visibility.primary(inviter.id);
+          const writer=this.visibility.primary(source.parentInvocationId!);
+          const wait=this.obligations.statementContinuation(inviter.id,writer.id);
+          const frozen=this.contract(inviter.id);
+          if(binding.requested && status==='succeeded' && i.acceptance==='accepted' && wait!==false &&
+            inviter.roomMember?.id===i.roomMember?.id && !original.withdrawnAt && frozen.sourceRevision===original.revision &&
+            frozen.sourceDigest===hash(original.content) && inviter.status==='succeeded' && !inviter.cancelRevision){
+            // The public successor has only the original public parent. No private
+            // identifiers, tool arguments, observations or reply bodies enter it.
+            const next=this.addSource({conversationId:i.conversationId,kind:'job_result',requestedTargets:[i.memberId],
+              parentInvocationId:inviter.id,authorMemberId:i.memberId,depth:original.depth+1,coordinationOriginSourceId:original.id,
+              ...(original.projectWork && {projectWork:true,projectGrantRevision:original.projectGrantRevision}),
+              content:'继续原来的公开委托。仅根据本轮公开材料处理并汇报。\n'+original.content});
+            this.db.prepare('UPDATE cc_statement_returns SET continuation=? WHERE callback=?').run(next.id,source.id);
+            if(wait)this.obligations.settleStatementWait(wait,next);
+          }else if(wait)this.obligations.settleStatementWait(wait);
+        }
       }
       this.cooperation.observeGroupFinish(source,i);
       this.obligations.onFinish(i);
@@ -1221,7 +1312,7 @@ export class CollaborationStore {
       const batch = this.get<DispatchBatch>('cc_batches', i.batchId); const source = this.get<SourceWork>('cc_sources', batch.sourceId);
       if (source.revision !== c.sourceRevision || hash(source.content) !== c.sourceDigest) throw new AppError(409, '来源已变化，不能使用旧执行的输入。', 'inputs_changed');
       const response = this.response(i.responseId); const legacy = c.contextPolicyVersion === 'legacy-history-40-v1';
-      const build = (additionalSources: SourceWork[]) => assembleContext({ invocation: i, memberContext: c.memberContext, roomRuleTurn:c.roomRuleTurn, externalScope:c.externalScope, coordinationPolicy:c.coordinationPolicy, collectionOwnerPolicy:c.collectionOwnerPolicy, deliveryEvidencePolicy:c.deliveryEvidencePolicy, finalTextPolicy:c.finalTextPolicy, itemEvidenceField:c.itemEvidenceField, itemNames:c.itemNames, packageReplyReceipt:c.packageReplyReceipt, obligationPolicy:c.obligationPolicy, continuationPolicy:c.continuationPolicy, handoffPolicy:c.handoffPolicy, webResearch:c.webResearch,projectBrowser:c.projectBrowser,gitDelivery:c.gitDelivery,projectWork: c.projectWork, mayRunProjectNpmTest:c.mayRunProjectNpmTest, projectNpmChecks:c.projectNpmChecks, mayExportProjectFile:c.mayExportProjectFile, mayRequestProjectReview:c.mayRequestProjectReview, reviewOrigin: c.projectReview && this.projectReviews.originalRequest(i.conversationId,c.projectReview), crossPolicy: c.toolPolicyVersion === 'cross-action-v1', memorySnapshot: c.memorySnapshot, visibility: c.visibility, taskSnapshot: c.taskSnapshot, taskPolicy: ['bounded-public-context-tasks-v2', 'bounded-public-context-artifacts-v3', 'bounded-public-context-cooperation-v4', 'bounded-visible-context-v5'].includes(c.contextPolicyVersion), artifactPolicy: ['managed-artifacts-v1', 'cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(c.toolPolicyVersion), cooperationPolicy: ['cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(c.toolPolicyVersion ?? ''), additionalSources, additionalCallers: additionalSources.filter(s => s.parentInvocationId).map(s => this.invocation(s.parentInvocationId!)), reviewSnapshot: c.reviewSnapshot, source: { ...source, content: this.visibility.sourceContent(source) }, batch: { ...batch, historyCutoff: c.historyCutoff }, roster: c.roster,
+      const build = (additionalSources: SourceWork[]) => assembleContext({ invocation: i, memberContext: c.memberContext, roomRuleTurn:c.roomRuleTurn, externalScope:c.externalScope, coordinationPolicy:c.coordinationPolicy, collectionOwnerPolicy:c.collectionOwnerPolicy, deliveryEvidencePolicy:c.deliveryEvidencePolicy, finalTextPolicy:c.finalTextPolicy, itemEvidenceField:c.itemEvidenceField, itemNames:c.itemNames, packageReplyReceipt:c.packageReplyReceipt, obligationPolicy:c.obligationPolicy, continuationPolicy:c.continuationPolicy, handoffPolicy:c.handoffPolicy, webResearch:c.webResearch,projectBrowser:c.projectBrowser,gitDelivery:c.gitDelivery,projectWork: c.projectWork, mayRunProjectNpmTest:c.mayRunProjectNpmTest, projectNpmChecks:c.projectNpmChecks, mayExportProjectFile:c.mayExportProjectFile, mayRequestProjectReview:c.mayRequestProjectReview, reviewOrigin: c.projectReview && this.projectReviews.originalRequest(i.conversationId,c.projectReview), crossPolicy: c.toolPolicyVersion === 'cross-action-v1', memorySnapshot: c.memorySnapshot, visibility: c.visibility, taskSnapshot: c.taskSnapshot, taskPolicy: ['bounded-public-context-tasks-v2', 'bounded-public-context-artifacts-v3', 'bounded-public-context-cooperation-v4', 'bounded-visible-context-v5'].includes(c.contextPolicyVersion), artifactPolicy: ['managed-artifacts-v1', 'cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(c.toolPolicyVersion), cooperationPolicy: ['cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(c.toolPolicyVersion ?? ''), additionalSources, additionalCallers: additionalSources.filter(s => s.parentInvocationId).map(s => this.invocation(s.parentInvocationId!)), reviewSnapshot: c.reviewSnapshot, source: { ...source, content: this.factors.preparationContent(source) ?? this.visibility.sourceContent(source) }, batch: { ...batch, historyCutoff: c.historyCutoff }, roster: c.roster,
         history: (c.historySnapshot ?? []).map(m => ({ ...m, sequence: m.sequence! })), historySourceSnapshots: c.historySourceSnapshots,
         ...(source.parentInvocationId ? { caller: this.invocation(source.parentInvocationId) } : {}) });
       let assembly = legacy ? undefined : build([]);

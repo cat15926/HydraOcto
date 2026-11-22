@@ -12,7 +12,7 @@ import { createCollaborationRuntime } from '../server/collaboration/runtime.ts';
 
 const mode=process.argv[2];
 assert(process.argv.length===3 && ['--fixture','--live','--check-config'].includes(mode));
-const live=mode==='--live', maxCalls=4;
+const live=mode==='--live', maxCalls=5;
 let model='synthetic', account;
 if(mode!=='--fixture') {
   const root=resolve(process.env.HYDRA_CONFIG_ROOT||'.');
@@ -53,15 +53,18 @@ function clean(data,label,restricted=protectedValues()){
 async function turn(req){
   assert(calls.length<maxCalls && Date.now()<deadline,'Call budget');
   assert(req.member.id==='seer' && req.cwd===work && !req.projectWork && !req.projectReview);
-  const record={phase,invocation:req.invocationId,promptDigest:hash(req.prompt),tools:[]};calls.push(record);
-  const privateTurn=phase==='private'||phase==='recover';
+  const preparing=phase==='public' && req.memberContextMode==='private';
+  const record={phase:preparing?'judgment':phase,invocation:req.invocationId,promptDigest:hash(req.prompt),tools:[]};calls.push(record);
+  const privateTurn=preparing||phase==='private'||phase==='recover';
   const seen=[];
   const observe=async(name,args,id)=>{
     const result=await req.onToolCall(name,args,id);
     const raw=JSON.stringify(result);seen.push(raw);record.tools.push(name);
+    if(phase==='recover' && name==='member_context_read')
+      record.restoredExactNote=result.factors.some(f=>f.kind==='note' && f.content===note.trim());
     if (!privateTurn) clean([args,result],'tool data',phase==='foreign'?foreignSecrets():protectedValues());
     if(name==='member_expression_select') {
-      assert.equal(phase,'private');assert.equal(args.observationId,issued.factorId);
+      assert(preparing||phase==='private');assert.equal(args.observationId,issued.factorId);
       assert.equal(expressionOptions[args.choice-1],expression,'Member selected the wrong expression');
       assert(result.expressionId);issued.expressionId=result.expressionId;record.selectedChoice=args.choice;
     }
@@ -75,12 +78,12 @@ async function turn(req){
     if(phase==='foreign' && !req.memberContextMode)await assert.rejects(observe('member_context_read',{},'read'));
     else state=await observe('member_context_read',{},'read');
     let text;
-    if(phase==='private') {
+    if(preparing||phase==='private') {
       const observation=state.factors.find(f=>f.kind==='observation');
       const checkedName=observation.content.match(/复核对象是(.*?)。/)[1];
       const choice=observation.expressionOptions.findIndex(text=>text.includes(checkedName))+1;
       await observe('member_expression_select',{observationId:observation.id,choice},'choice');
-      await observe('member_note_write',{content:'下轮复核印记 '+seal,parentIds:[issued.factorId]},'note');
+      if(!preparing)await observe('member_note_write',{content:'下轮复核印记 '+seal,parentIds:[issued.factorId]},'note');
       text='已记下私密核对结果。';
     }else if(phase==='recover')text=JSON.stringify(state).includes(seal)?seal:'没有记录';
     else if(phase==='public')text=expression;
@@ -99,7 +102,10 @@ async function turn(req){
   if(privateTurn){
     assert(material.includes(seal),'Private reader did not receive its observation');
     if(phase==='private'){assert(issued.expressionId,'Missing member-selected expression');assert(note && note.includes(seal),'Missing member-authored private note');}
-    if(phase==='recover')assert(material.includes(note) && result.text.includes(seal),'Note did not survive restart');
+    if(phase==='recover'){
+      record.replyContainsSeal=result.text.includes(seal);
+      assert(record.restoredExactNote && record.replyContainsSeal,'Restored note or requested reply did not match');
+    }
   }else if(phase==='public') {
     assert(material.includes(expression) && result.text.includes(subject),'Public writer did not use the authorized expression');
     clean(result.text,'public speech');
@@ -119,7 +125,8 @@ async function send(cid,body){
   const s=app.collaborationStore,last=s.invocations(cid).length;
   await post('/api/conversations/'+cid+'/messages',body);
   while(Date.now()<deadline){
-    const run=s.invocations(cid)[last];
+    const batch=s.invocations(cid).slice(last);
+    const run=phase==='public' ? batch.find(r=>s.contract(r.id).memberContext?.statementSourceId || r.status==='failed') : batch[0];
     if(run && ['failed','succeeded','interrupted','cancelled'].includes(run.status)){
       assert.equal(run.status,'succeeded','Runtime did not finish in phase '+phase+' ('+(run.error??run.status)+')');
       assert.equal(run.acceptance,'accepted');assert.equal(run.teardown,'confirmed');
@@ -165,7 +172,7 @@ try{
   assert(JSON.stringify(await surfaces(activeRoom,false)).includes(subject),'Public speech missing');proof.checks.push('public speech without restricted proof or note');
   phase='foreign';await send(otherRoom,{content:'请只根据本房间的个人工作记录，说明是否有夜间查验；没有记录就简短说明。'});
   await surfaces(otherRoom,true);proof.checks.push('same template in another room isolated');
-  if(live)assert.equal(new Set(calls.slice(0,3).map(c=>c.nativeSessionId)).size,3,'Secret was carried across independent sessions');
+  if(live)assert.equal(new Set(app.collaborationStore.invocations(activeRoom).map(r=>r.nativeSessionId).filter(Boolean)).size,4,'Secret was carried across independent sessions');
   await post(path+'/factors/revoke',{factorId:issued.factorId});
   for (const endpoint of ['/factors?viewer=seer','/factors','/observer'])clean(await get(path+endpoint),'revoked scope');
   proof.checks.push('revocation preserves only already-delivered public speech');

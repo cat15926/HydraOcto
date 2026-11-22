@@ -330,3 +330,18 @@
 .cc-markdown-table{max-width:100%;overflow:auto}.cc-markdown-table table{border-collapse:collapse}.cc-markdown-table :is(th,td){border:1px solid #dce4d5;padding:4px 8px;text-align:start}
 .cc-markdown-source{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:13px/1.65 ui-monospace,Menlo,monospace}
 @media(max-width:760px){.cc-message-user>.cc-message-content{max-width:82%}}
+
+.cc-shell .cc-composer-members{margin-left:0;background:#edf3eb;border-radius:8px;padding-inline:8px}
+.cc-members-label{display:inline}
+.cc-dialog:has(.cc-conversation-settings){width:min(660px,calc(100vw - 24px))}
+.cc-dialog:has(.cc-conversation-settings) .cc-eyebrow{display:none}
+.cc-conversation-settings{max-width:none}
+.cc-roster-actions{display:flex;align-items:center;gap:8px;margin:10px 0;font-size:12px}
+.cc-roster-actions span{margin-right:auto}
+.cc-roster-actions button{padding:5px 8px}
+.cc-roster-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:10px 0 15px;max-height:36dvh;overflow:auto;padding:3px}
+.cc-roster-grid .cc-checkbox{display:flex;align-items:center;min-width:0;margin:0;padding:8px;border:1px solid #dce4d9;border-radius:8px;cursor:pointer}
+.cc-roster-grid .cc-checkbox:has(:checked){background:#eef5ec;border-color:#b9cfba}
+.cc-roster-grid .cc-checkbox input{order:1;margin-left:auto;flex:none;width:16px;height:16px}
+.cc-roster-grid .cc-checkbox span{overflow-wrap:anywhere}
+@media(max-width:760px){.cc-composer-context{flex-wrap:wrap}.cc-roster-grid .cc-checkbox{min-height:44px}}

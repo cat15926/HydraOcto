@@ -9,13 +9,13 @@ import type { RoomRuleTurn, RuntimeEvent } from '../../shared/collaboration.js';
 export const rules = '12人预女猎白，无警长，4狼4民4神，屠边。狼投票取最高票，同票取最小座次。预言家每夜查一位他人。女巫两药各一瓶，不能自救或同夜双药；可对各可能刀口预先选择是否救、否则是否毒。猎人预选自己当次出局的枪口，可不开枪，中毒不开枪。白痴首次被放逐翻牌存活，失去投票权。白天讨论后公开投票，最高平票不放逐。狼全灭好人胜，民或神全灭狼人胜。';
 type Role='wolf'|'villager'|'seer'|'witch'|'hunter'|'idiot';
 type Phase='night'|'discuss'|'vote'|'finished';
-type Stance='suspect'|'defend'|'uncertain'|'claim_good'|'claim_wolf';
-const labels:Record<Stance,string>={suspect:'怀疑',defend:'倾向相信',uncertain:'希望再观察',claim_good:'声称查验为好人',claim_wolf:'声称查验为狼人'};
+type Stance='suspect'|'defend'|'uncertain'|'claim_good'|'claim_wolf'|'withhold';
+const labels:Record<Stance,string>={suspect:'怀疑',defend:'倾向相信',uncertain:'希望再观察',claim_good:'声称查验为好人',claim_wolf:'声称查验为狼人',withhold:'保留判断'};
 type Action={target?:string;stance?:Stance;saveIf?:string[];poison?:string;shoot?:string};
 interface Seat { memberId:string; instance:string; role:Role; alive:boolean; revealed?:boolean }
 interface PhaseActions { epoch:number; by:string; invocation:string; previousInvocations?:string[]; action:Action; publicText:string }
 export interface Game {
- id:string; room:string; host:string; hostInstance:string; players:Seat[]; phase:Phase; day:number; epoch:number; antidote:boolean; poison:boolean;
+ speechPolicy?:'invitation-v1'; id:string; room:string; host:string; hostInstance:string; players:Seat[]; phase:Phase; day:number; epoch:number; antidote:boolean; poison:boolean;
  actions:PhaseActions[]; history:string[]; investigations:{seer:string;target:string;wolf:boolean;seal:string;epoch:number}[]; winner?:string;
 }
 const bad=(message:string):never=>{throw new AppError(409,message,'room_rules_conflict');};
@@ -25,6 +25,7 @@ export function newGame(id:string,room:string,host:string,hostInstance:string,pl
  for(let i=roles.length-1;i>0;i--){const j=randomInt(i+1);[roles[i],roles[j]]=[roles[j]!,roles[i]!];}
  return {id,room,host,hostInstance,players:players.map((s,i)=>({...s,alive:true,role:roles[i]!})),day:1,epoch:1,phase:'night',antidote:true,poison:true,actions:[],investigations:[],history:['标准局开局。']};
 }
+function speechSlot(g:Game,seat:string){return JSON.stringify([g.id,g.epoch,seat]);}
 function living(g:Game){return g.players.filter(s=>s.alive);}
 function needed(g:Game){return g.phase==='finished'?[]:living(g).filter(s=>g.phase!=='vote'||!s.revealed);}
 function current(g:Game){return g.actions.filter(a=>a.epoch===g.epoch);}
@@ -42,7 +43,9 @@ export function registerAction(g:Game,s:Seat,invocation:string,input:Record<stri
  const allowed=['epoch'];
  if(g.phase==='discuss'){
   allowed.push('target','stance');if(typeof input.stance!=='string'||!Object.hasOwn(labels,input.stance))bad('请选择公开观点。');
-  action.stance=input.stance as Stance;action.target=target(input.target).memberId;
+  action.stance=input.stance as Stance;
+  if(action.stance==='withhold'){if(!g.speechPolicy || input.target!==undefined)bad('保留判断时无需指定对象。');}
+  else action.target=target(input.target).memberId;
  }else if(g.phase==='vote'||s.role==='wolf'||s.role==='seer'){
   allowed.push('target');const t=target(input.target);
   if(g.phase==='night'&&s.role==='wolf'&&t.role==='wolf')bad('本局夜袭对象必须是其他阵营成员。');
@@ -85,7 +88,7 @@ export function settlePhase(g:Game){
   if(!saved&&victim.alive)remove(victim,true);
   const deaths=initial.filter(s=>!s.alive);g.history.push(prefix+'夜结束。'+(deaths.length?'出局：'+deaths.map(s=>s.memberId).join('、'):'平安夜。'));g.phase='discuss';
  }else if(g.phase==='discuss'){
-  g.history.push(prefix+'天讨论。'+actions.map(a=>a.publicText).join(' '));g.phase='vote';
+  g.history.push(g.speechPolicy ? prefix+'天讨论已结束，发言见会话原文。' : prefix+'天讨论。'+actions.map(a=>a.publicText).join(' '));g.phase='vote';
  }else{
   const out=mostVotes(g,actions.map(a=>a.action.target!),false);
   g.history.push(prefix+'天投票。'+actions.map(a=>a.by+'→'+a.action.target).join('，'));
@@ -107,12 +110,12 @@ export function gameTools(kind:RoomRuleTurn['kind']) {
  const spec=(name:string,description:string,properties:Record<string,unknown>,required:string[])=>({name,description,inputSchema:{type:'object',properties,required,additionalProperties:false}});
  if(kind==='host')return [
   spec('game_open','Open or recover a standard twelve-seat game on your own existing main obligation. Only public facts are returned. The referee manages invitations through multi_mention, passing obligationId and the missing members, then ends the turn until replies arrive.',{obligationId:field},['obligationId']),
-  spec('game_read','Read public history and current epoch. Invite only missing members (one is allowed for a repair); pendingConfirmation awaits a terminal receipt. If both lists are empty, settle the epoch.',{obligationId:field},['obligationId']),
+  spec('game_read','Read public history and current epoch. Invite only missing members (one is allowed for a repair); pendingConfirmation awaits a terminal receipt. Collect missing private actions together in one invitation. When next is invite_one_public_speaker choose ONE missing speaker and ask for their own public response to prior speakers. If both lists are empty, settle the epoch.',{obligationId:field},['obligationId']),
   spec('game_settle','Confirm the current epoch only after the actual signed decisions and terminal executions are available. Returns the public result, next epoch, eligible players and any winner. You decide on the next invitation or final delivery. Include the returned winner label verbatim in the final summary.',{obligationId:field,epoch},['obligationId','epoch'])
  ];
  return [
   spec('game_read','Read your seat, role, permitted observations, public history and current epoch. No input is needed.',{},[]),
-  spec('game_act','Register your own choice in the epoch from game_read. If your read returns reaffirm:true, send only epoch and confirmPrior:true to re-sign your immutable choice (no new vote). Otherwise send only applicable fields: at night wolf/seer must choose target, witch may send saveIf (list excluding self) or poison, hunter may preselect shoot, others send only epoch. During discuss send target and stance; during vote send target (hunter may also send shoot). Use exact living member IDs, exclude yourself. A successful receipt commits your action: end your turn.',{epoch,confirmPrior:{type:'boolean',enum:[true]},target:field,stance:{type:'string',enum:Object.keys(labels)},saveIf:{type:'array',items:field,maxItems:11},poison:field,shoot:field},['epoch'])
+  spec('game_act','Register your own choice in the epoch from game_read. If your read returns reaffirm:true, send only epoch and confirmPrior:true to re-sign your immutable choice (no new vote). Otherwise send only applicable fields: at night wolf/seer must choose target, witch may send saveIf (list excluding self) or poison, hunter may preselect shoot, others send only epoch. During discuss send target and stance, or in a new game keep your assessment private with stance=withhold and no target; during vote send target (hunter may also send shoot). Use exact living member IDs, exclude yourself. A successful receipt commits your action: end your turn.',{epoch,confirmPrior:{type:'boolean',enum:[true]},target:field,stance:{type:'string',enum:Object.keys(labels)},saveIf:{type:'array',items:field,maxItems:11},poison:field,shoot:field},['epoch'])
  ];
 }
 
@@ -132,6 +135,22 @@ export function playerEvidence(event:RuntimeEvent):RuntimeEvent|undefined {
 }
 export class WerewolfRules {
  constructor(private readonly store:CollaborationStore){}
+ request(content:string, singleHost=false):RoomRuleTurn|undefined {
+  // The domain offers tools for a request to play. Opening still requires a member's
+  // tool call, an owned root obligation and an eligible roster.
+  if(!/(?:狼人杀|预女猎白|werewolf)/i.test(content) || /(?:不要|别|暂不|不想|不)(?:开局|开始|主持|组织|玩)/.test(content))return;
+  if(!/(?:主持|开局|开始|组织|发起|来一局|玩一|玩.{0,4}狼人杀|进行一|开展|run |start |play |host )/i.test(content))return;
+  // An incidental mention or a planning question can describe a game without commissioning one.
+  const instruction=content.trim().replace(/^(?:@[^\s，,：:]+[\s，,：:]+)+/u,'');
+  const clauses=instruction.split(/[，,。.!！；;：:\n]+/u).map(part=>part.trim()).filter(Boolean);
+  // Enforce receipt-based recovery only for an unqualified opening command and
+  // observer clauses. Extra conditions keep the ordinary conversational contract.
+  const observer=/^(?:(?:我|用户|发起人|全程|仅|只|就|作为|作|当|是|旁观|观众|不参与(?:游戏|推进|投票)?|不下场))+$/u;
+  const start=/^(?:(?:请|帮我|麻烦|现在|马上|直接|由你|你来|你)\s*)*(?:组织|主持|开始|开局|发起|开展|来|玩)(?:(?:一场|一局|一次|本场|本局|这个|其他成员|房间成员|常规局|标准局|常规|标准|十二人|12人|的|玩))*狼人杀(?:游戏|标准局|常规局|对局)?$/u;
+  const immediate=singleHost && clauses.some(c=>observer.test(c) && /旁观|观众|不参与/.test(c)) &&
+    clauses.filter(c=>start.test(c)).length===1 && clauses.every(c=>start.test(c)||observer.test(c));
+  return {kind:'host',...(immediate && {openingPolicy:'receipt-v1' as const}),speechPolicy:'invitation-v1',requestPolicy:'claude-header-v1',publicationPolicy:'room-root-v1'};
+ }
  get(id:string,cid:string){
   const row=this.store.db.prepare('SELECT value FROM cc_werewolf WHERE id=? AND conversation_id=?').get(id,cid) as {value:string}|undefined;
   return row?JSON.parse(row.value) as Game:undefined;
@@ -154,12 +173,19 @@ export class WerewolfRules {
    if(!receipt||receipt==='retry')missing.push(seat.memberId);
    else if(receipt==='pending')pendingConfirmation.push(seat.memberId);
   }
+  if(g.speechPolicy && g.phase==='discuss' && !missing.length && !pendingConfirmation.length) {
+   const speakers=needed(g).filter(s=>!this.store.factors.statementReceipt(speechSlot(g,s.memberId))).map(s=>s.memberId);
+   return {missing:speakers,pendingConfirmation,...(speakers.length>0 && {next:'invite_one_public_speaker'})};
+  }
   return {missing,pendingConfirmation};
  }
  collection(id:unknown,cid:string,member:string):RoomCollectionAuthorization|undefined {
   if(typeof id!=='string')return;
   const g=this.get(id,cid);
-  if(g&&g.host===member)return {turn:{kind:'player',gameId:g.id,epoch:g.epoch},members:this.outstanding(g).missing,maxCollections:32};
+  if(!g || g.host!==member)return;
+  const state=this.outstanding(g),members=state.missing,maxCollections=g.speechPolicy ? 256 : 32;
+  if(state.next)return {members,maxCollections,statementSlots:new Map(members.map(m=>[m,speechSlot(g,m)]))};
+  return {turn:{kind:'player',gameId:g.id,epoch:g.epoch},members,maxCollections};
  }
  assertDelivery(id:string,cid:string,summary:unknown){
   const g=this.get(id,cid);
@@ -167,12 +193,19 @@ export class WerewolfRules {
   if(!g.winner||g.phase!=='finished')return bad('本局尚未结算到胜负，不能提前交付。');
   if(typeof summary!=='string'||!summary.includes(g.winner))bad('请在最终交付里写明本局结算的胜方：'+g.winner+'。');
  }
+ private discussion(g:Game){
+  if(!g.speechPolicy)return {};
+  const epoch=g.phase==='vote' ? g.epoch-1 : g.epoch;
+  const ids=new Set(g.players.map(s=>this.store.factors.statementReceipt(JSON.stringify([g.id,epoch,s.memberId]))?.message_id));
+  return {publishedDiscussion:this.store.visibility.publicHistory(g.room).filter(m=>ids.has(m.id))
+   .map(m=>({memberId:m.memberId,messageId:m.id,content:m.content}))};
+ }
  private save(g:Game){this.store.db.prepare('INSERT INTO cc_werewolf VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(g.id,g.room,JSON.stringify(g));}
  result(invocationId:string,status:string){
   const i=this.store.invocation(invocationId),t=this.store.contract(invocationId).roomRuleTurn;
   if(t?.kind!=='player')return;
   const g=this.get(t.gameId,i.conversationId),entry=g?.actions.find(a=>a.invocation===i.id&&a.epoch===t.epoch);
-  return status==='succeeded'&&entry?entry.publicText:'本席未提交有效行动。';
+  return status==='succeeded'&&entry?(g?.speechPolicy?'本席行动已登记。':entry.publicText):'本席未提交有效行动。';
  }
  tool(id:string,name:string,args:Record<string,unknown>){
   return this.store.artifacts.port.tx(()=>{
@@ -186,7 +219,7 @@ export class WerewolfRules {
     if(!seat||!seat.alive||o?.state!=='waiting'||o.activeGroupId!==this.store.visibility.primary(id).groupId||o.owner.instanceId!==g.hostInstance)return bad('本席不具备当前行动权。');
     const previous=current(g).find(a=>a.by===seat.memberId);
     const reaffirm=!!previous&&previous.invocation!==id&&this.receipt(previous)==='retry';
-    if(name==='game_read')return {...privateState(g,seat),reaffirm};
+    if(name==='game_read')return {...privateState(g,seat),...this.discussion(g),reaffirm};
     if(name!=='game_act')return bad('本席不可执行该操作。');
     if(previous&&previous.invocation!==id&&!reaffirm)return bad('原先的执行仍待核实或已经签收。');
     let choice=args;
@@ -196,6 +229,10 @@ export class WerewolfRules {
      choice={epoch:args.epoch,...previous.action};
     }
     const result=registerAction(g,seat,id,choice);
+    if(!previous && g.speechPolicy && g.phase==='discuss' && choice.stance!=='withhold'){
+     const entry=current(g).find(a=>a.by===seat.memberId)!;
+     this.store.factors.recordScopedClaim(c.roomMember,speechSlot(g,seat.memberId),entry.publicText,id);
+    }
     if(previous&&reaffirm){
      (previous.previousInvocations??=[]).push(previous.invocation);
      previous.invocation=id;
@@ -207,16 +244,17 @@ export class WerewolfRules {
    let g=this.get(o.id,cid);
    if(name==='game_open'&&!g){
     const players=this.store.workbench.conversation(cid).memberIds.filter(m=>m!==i.memberId).map(memberId=>({memberId,instance:this.store.roomMembers.resolve(cid,memberId).id}));
-    g=newGame(o.id,cid,i.memberId,c.roomMember!.id,players);this.save(g);
+    g=newGame(o.id,cid,i.memberId,c.roomMember!.id,players);g.speechPolicy=t.speechPolicy;this.save(g);
    }
    if(!g||g.hostInstance!==c.roomMember!.id)return bad('本局与当前负责人不匹配。');
    if(name==='game_settle'&&(!Number.isSafeInteger(args.epoch)||Number(args.epoch)<1))return bad('请指定可核对的阶段。');
    if(name==='game_settle'&&args.epoch===g.epoch){
     if(current(g).some(a=>this.receipt(a)!=='accepted'))return bad('尚有行动未确认成功退出。');
+    if(g.speechPolicy && g.phase==='discuss' && this.outstanding(g).missing.length) return bad('仍有公开发言待签收。');
     settlePhase(g);this.save(g);
    }else if(name==='game_settle'&&args.epoch!==g.epoch-1)bad('请检查当前阶段。');
    else if(!['game_settle','game_read','game_open'].includes(name))bad('本轮不能调用该规则工具。');
-   return {...publicState(g),...this.outstanding(g)};
+   return {...publicState(g),...this.outstanding(g),...this.discussion(g)};
   });
  }
 }

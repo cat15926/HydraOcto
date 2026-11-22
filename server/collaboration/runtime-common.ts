@@ -84,9 +84,9 @@ interface RuntimeToolSpec {
   inputSchema: { type: string; properties: Record<string, unknown>; required?: readonly string[]; additionalProperties?: boolean };
 }
 
-export function runtimeTools(request: Pick<RuntimeRequest, 'externalScope' | 'roomRuleTurn' | 'coordinationPolicy' | 'collectionOwnerPolicy' | 'deliveryEvidencePolicy' | 'finalTextPolicy' | 'itemEvidenceField' | 'packageReplyReceipt' | 'handoffPolicy' | 'mayRequestPublicStatement' | 'memberContextMode' | 'obligationPolicy' | 'continuationPolicy' | 'projectBrowser' | 'projectPreview' | 'webResearch' | 'gitDelivery' | 'toolPolicyVersion' | 'visibility' | 'projectWork' | 'mayProposeProject' | 'projectReview' | 'mayRequestProjectReview' | 'mayExportProjectFile' | 'mayRunProjectNpmTest' | 'projectNpmChecks' | 'workspaceGrant'> & {member?:Pick<RuntimeRequest['member'],'carrier'>}): RuntimeToolSpec[] {
+export function runtimeTools(request: Pick<RuntimeRequest, 'externalScope' | 'roomRuleTurn' | 'coordinationPolicy' | 'collectionOwnerPolicy' | 'deliveryEvidencePolicy' | 'finalTextPolicy' | 'itemEvidenceField' | 'packageReplyReceipt' | 'handoffPolicy' | 'mayRequestPublicStatement' | 'memberContextMode' | 'statementReturn' | 'obligationPolicy' | 'continuationPolicy' | 'projectBrowser' | 'projectPreview' | 'webResearch' | 'gitDelivery' | 'toolPolicyVersion' | 'visibility' | 'projectWork' | 'mayProposeProject' | 'projectReview' | 'mayRequestProjectReview' | 'mayExportProjectFile' | 'mayRunProjectNpmTest' | 'projectNpmChecks' | 'workspaceGrant'> & {member?:Pick<RuntimeRequest['member'],'carrier'>}): RuntimeToolSpec[] {
   if (request.roomRuleTurn?.kind === 'player') return gameTools('player');
-  if (request.memberContextMode === 'private' || request.memberContextMode === 'writing') return memberContextTools(request.memberContextMode);
+  if (request.memberContextMode === 'private' || request.memberContextMode === 'writing') return memberContextTools(request.memberContextMode,request.statementReturn);
   const obligations = obligationTools(request);
   if (request.projectReview) return request.toolPolicyVersion === 'cross-action-v1' && !request.visibility && !request.projectWork
     ? [...projectReviewTools(request.projectReview), ...obligations] : [];
@@ -108,7 +108,7 @@ export function runtimeTools(request: Pick<RuntimeRequest, 'externalScope' | 'ro
     if (t.name !== 'collaboration_request') return t;
     if (request.mayRequestPublicStatement) {
       t = {...t, description: t.description + ' For a public statement informed by member materials, set publicStatement=true and target one member (yourself is allowed). This queues a separate, isolated speaking turn.',
-        inputSchema:{...t.inputSchema, properties:{...t.inputSchema.properties, publicStatement:{type:'boolean'}}}};
+        inputSchema:{...t.inputSchema, properties:{...t.inputSchema.properties, publicStatement:{type:'boolean'}, statementTo:{type:'array',items:{type:'string'},minItems:1,maxItems:10,description:'Optional limited audience including both you and the speaker.'}}}};
     }
     if (!obligations.length) return t;
     return {
@@ -197,7 +197,7 @@ export async function executeTool(request: RuntimeRequest, name: string, args: J
   request.onEvent({ kind: 'tool', detail: { name, callId, state: 'started' } });
   let result: unknown;
   try {
-    if (name.startsWith('game_') || name === 'member_context_read' || name === 'member_note_write' || name === 'member_expression_select' || name.startsWith('opinion_') || name.startsWith('package_') || name.startsWith('obligation_') || name.startsWith('cross_') || name.startsWith('action_') || name.startsWith('project_web_') || name === 'project_git_deliver' || name === 'project_service_start' || name === 'project_browser_check' || name === 'project_mcp_search' || name === 'project_environment_check' || name === 'project_export_request' || name === 'project_npm_test' || name.startsWith('project_review_') || name === 'project_work_propose' || name === 'collaboration_request' || name.startsWith('task_') || name.startsWith('artifact_') || name.startsWith('review_') || name === 'user_question' || name.startsWith('conversation_') || name === 'multi_mention' || name.startsWith('memory_') || name === 'material_search') result = await request.onToolCall(name, args, callId);
+    if (name.startsWith('game_') || name==='member_resume_original' || name === 'member_context_read' || name === 'member_note_write' || name === 'member_expression_select' || name.startsWith('opinion_') || name.startsWith('package_') || name.startsWith('obligation_') || name.startsWith('cross_') || name.startsWith('action_') || name.startsWith('project_web_') || name === 'project_git_deliver' || name === 'project_service_start' || name === 'project_browser_check' || name === 'project_mcp_search' || name === 'project_environment_check' || name === 'project_export_request' || name === 'project_npm_test' || name.startsWith('project_review_') || name === 'project_work_propose' || name === 'collaboration_request' || name.startsWith('task_') || name.startsWith('artifact_') || name.startsWith('review_') || name === 'user_question' || name.startsWith('conversation_') || name === 'multi_mention' || name.startsWith('memory_') || name === 'material_search') result = await request.onToolCall(name, args, callId);
     else if (name === 'workspace_read' || name === 'workspace_list') {
       if (args.path !== undefined && typeof args.path !== 'string') throw new Error('path must be a relative string.');
       if (request.workspaceGrant) verifyWorkspace(request.workspaceGrant);

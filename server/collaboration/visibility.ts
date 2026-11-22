@@ -8,6 +8,10 @@ import type { CollaborationStore } from './store.js';
 
 export const textDigest = (text: string) => createHash('sha256').update(text).digest('hex');
 export const privateScope = (v?: MessageVisibility) => v?.kind === 'private' && !v.revealedAt;
+/** Only reveal the bound recipients to the invited member during preparation or writing. */
+export function statementAudienceHint(scope?: MessageVisibility): string {
+  return scope && privateScope(scope) ? '本次发言的接收成员为 ' + JSON.stringify(scope.memberIds) + '。' : '';
+}
 export function scopeKey(v?: MessageVisibility): string {
   if (!v || !privateScope(v)) return 'public';
   const members = [...v.memberIds].sort();
@@ -112,6 +116,10 @@ export class VisibilityService {
       const targets = this.audience(cid, input.excerptTargets);
       if (!targets) throw new AppError(400, '选段分享需要明确接收成员。');
       if (visibility && scopeKey(visibility) !== scopeKey(targets)) throw new AppError(400, '选段接收范围必须一致。');
+      for(const ref of input.excerptRefs){
+        const message=this.messages(cid).find(m=>m.id===ref.messageId);
+        if(message && this.restrictedStatement(message) && targets!.memberIds.some(id=>!this.allows(cid,this.messageScope(message),id)))conflict('此发言仅可在原受众范围内引用。');
+      }
       this.resolveRefs(cid, input.excerptRefs);
       return targets;
     }
@@ -168,9 +176,12 @@ export class VisibilityService {
     const body = source?.crossRef || source?.actionRef ? this.sourceContent(source, undefined, false) : content;
     return { id, conversationId, memberId, author, content:body, createdAt, ...(attachmentIds?.length && { attachmentIds }) };
   }
-  observer(cid: string): PublicRoomView {
-    const { id, title } = this.assertConversation(cid);
-    const publicMessages = this.readable(cid).filter(message => {
+  private restrictedStatement(message:ConversationMessage){
+    return privateScope(this.messageScope(message)) && !!message.responseId &&
+      !!this.store.contract(this.store.response(message.responseId).invocationId).memberContext?.statementSourceId;
+  }
+  publicHistory(cid:string) {
+    return this.readable(cid).filter(message => {
       // System dispatches can contain private route, task or transfer identifiers.
       // Failed carrier output may include diagnostics rather than public speech.
       if (message.author === 'system' || privateScope(this.messageScope(message))) return false;
@@ -180,6 +191,10 @@ export class VisibilityService {
       if (source?.withdrawnAt) return false;
       return message.author !== 'member' || !message.sourceId || source?.publicStatement === true;
     });
+  }
+  observer(cid: string): PublicRoomView {
+    const { id, title } = this.assertConversation(cid);
+    const publicMessages=this.publicHistory(cid);
     const names = new Map(this.store.members().map(member => [member.id, member.name]));
     const messages = publicMessages.map(message => {
       const { id, memberId, author, content, createdAt } = this.scopedMessage(message);
@@ -246,7 +261,7 @@ export class VisibilityService {
       if (!['reveal', 'delete'].includes(String(input.action)) || m!.deletedAt) conflict();
       if (input.action === 'reveal') {
         const origin = m!.sourceId ? this.data.get<SourceWork>('cc_sources',m!.sourceId) : m!.responseId ? this.primary(this.store.response(m!.responseId).invocationId) : undefined;
-        if (origin?.crossRef || !privateScope(this.messageScope(m!)) || m!.excerptRefs?.length) conflict('仅未公开私聊可被整体公开；选段分享不能扩大授权。');
+        if (this.restrictedStatement(m!) || origin?.crossRef || !privateScope(this.messageScope(m!)) || m!.excerptRefs?.length) conflict('仅未公开私聊可被整体公开；选段分享不能扩大授权。');
         if (m!.replyTo) this.replyContent(cid, m!.replyTo);
         m!.visibility = { ...this.messageScope(m!)!, revealedAt: now() };
       } else m!.deletedAt = now();

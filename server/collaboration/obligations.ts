@@ -249,6 +249,23 @@ export class ObligationService {
     }
     return materials;
   }
+  // A plain host reply cannot wake a player. Bind the original request to the existing
+  // bounded reminder workflow if this successful turn left no first-round delivery.
+  unfinishedOpening(run:CollaborationInvocation):string|undefined {
+    const c=this.store.contract(run.id), turn=c.roomRuleTurn;
+    if(turn?.kind!=='host' || turn.openingPolicy!=='receipt-v1' || !c.obligationPolicy ||
+       !c.roomMember || run.status!=='running' || run.acceptance!=='accepted' || run.cancelRevision)return;
+    const source=this.store.visibility.primary(run.id);
+    if(source.withdrawnAt || source.visibility || source.requestedTargets.length!==1)return;
+    let root=this.forSource(source.id).find(o=>!o.parentId && o.owner.instanceId===c.roomMember!.id && o.currentSourceId===source.id);
+    if(!root && source.kind!=='user')return;
+    if(root && root.state!=='open')return;
+    if(root && this.store.roomRules.ownsPublicRoot(root.id,run.conversationId,run.memberId,c.roomMember.id) &&
+       this.store.cooperation.groups(run.conversationId).some(g=>g.contract?.obligationId===root!.id))return;
+    root??=this.open(run.id,{goal:'按原用户委托主持本局并交付实际胜负'},'room-opening-receipt');
+    return root.reminderCount ? '首轮玩家邀请仍未登记，开局受阻。请在原委托查看原因。'
+      : '首轮玩家邀请尚未登记，平台将由原主持接回开局委托。';
+  }
   /** Inspect only a table-shaped final answer. Progress, peer reports and routine messages keep their own identity. */
   rejectedItemReply(run:CollaborationInvocation,body:string) {
     const c=this.store.contract(run.id), field=c.itemEvidenceField;
@@ -482,6 +499,10 @@ export class ObligationService {
     }
     const last = this.raw(o.conversationId).filter(x => x.parentId === o.id).at(-1);
     if (last && (last.state !== 'delivered' || last.report?.outcome !== 'passed')) conflict('子委托未通过，不能完成最终交付。');
+    const turn=this.store.contract(o.originInvocationId).roomRuleTurn;
+    if(!o.parentId && turn?.kind==='host' && turn.openingPolicy==='receipt-v1' &&
+       !this.store.roomRules.ownsPublicRoot(o.id,o.conversationId,o.owner.memberId,o.owner.instanceId))
+      conflict('本局尚未开局，请先用 game_open 登记原委托对应的游戏。');
     this.store.roomRules.assertDelivery(o.id,o.conversationId,args.summary);
     this.opinions.assertDelivery(o);
     const packageEdition = this.store.versionPackages.deliveryProof(o.id);
@@ -501,6 +522,10 @@ export class ObligationService {
   private wait(id: string, args: Record<string,unknown>) {
     const {o} = this.authorize(id,args.obligationId);
     if (o.parentId || o.state !== 'open') conflict('请在开放的主责任上登记等待。');
+    const turn=this.store.contract(o.originInvocationId).roomRuleTurn;
+    if(turn?.kind==='host' && turn.openingPolicy==='receipt-v1' &&
+       !this.store.cooperation.groups(o.conversationId).some(g=>g.contract?.obligationId===o.id))
+      conflict('首轮玩家邀请尚未登记，请用规则工具开局并发送首轮征询。');
     const deadline = value(args.deadline,'截止时间',64), condition = value(args.condition,'等待条件');
     const durable = this.store.contract(id).continuationPolicy === 'durable-v1';
     const kind = args.kind === undefined && durable ? 'event' : args.kind;
@@ -577,6 +602,34 @@ export class ObligationService {
     const source = this.store.admitSource({conversationId:o.conversationId,kind:'job_result',requestedTargets:[owner.memberId], coordinationOriginSourceId:o.originSourceId, ...(parentInvocationId && {parentInvocationId,authorMemberId:this.store.invocation(parentInvocationId).memberId}),
       content:'责任 ' + o.id + ' · ' + o.goal + '\n' + content + '\n请先查询本轮委托，再决定下一步。',depth:0});
     o.currentSourceId = source.id; o.wakeSourceId = source.id; this.link(source.id,o.id);
+  }
+  waitForStatement(invocationId:string,slot:string){
+    const source=this.store.visibility.primary(invocationId);
+    const roots=this.forSource(source.id).filter(o=>!o.parentId && o.owner.memberId===this.store.invocation(invocationId).memberId);
+    if(!roots.length)return;
+    if(roots.length!==1)conflict('请在唯一的原委托中邀请成员。');
+    const {o}=this.authorize(invocationId,roots[0]!.id);
+    if(o.state!=='open' || o.delivery || o.activeGroupId)conflict('此委托已在等待或交付。');
+    o.wait={id:randomUUID(),kind:'event',condition:'等待成员答复后继续原委托',returnTo:{...o.owner},
+      ownerRevision:o.ownerRevision,deadline:new Date(this.clock()+30*60_000).toISOString()};
+    o.state='waiting';
+    this.store.db.prepare('INSERT INTO cc_statement_waits VALUES(?,?,?)').run(slot,o.id,o.wait.id);
+    this.save(o,'waiting');
+  }
+  statementContinuation(inviter:string,writerSource:string):Obligation|false|undefined{
+    const original=this.store.visibility.primary(inviter),run=this.store.invocation(inviter);
+    const bound=this.store.db.prepare(`SELECT w.obligation_id,w.wait_id FROM cc_statement_waits w
+      JOIN cc_statement_invitations i ON i.slot=w.slot WHERE i.source_id=?`).get(writerSource);
+    if(!bound)return this.isBoundSource(original.id)?false:undefined;
+    const o=this.row(original.conversationId,String(bound.obligation_id));
+    if(o.state!=='waiting' || o.wait?.id!==bound.wait_id || o.currentSourceId!==original.id || o.owner.instanceId!==run.roomMember?.id ||
+      !o.wait || Date.parse(o.wait.deadline)<=this.clock())return false;
+    return o;
+  }
+  settleStatementWait(o:Obligation,source?:SourceWork){
+    if(!source){this.block(o,'成员回报已结束，原委托待负责人复核。');return;}
+    delete o.wait;o.state='open';o.currentSourceId=source.id;o.wakeSourceId=source.id;
+    this.link(source.id,o.id);this.save(o,'statement_returned');
   }
   beginGroup(id: string, key: unknown, group: MentionGroup): NonNullable<MentionGroup['contract']> | string {
     if (this.store.contract(id).continuationPolicy !== 'durable-v1') conflict('此次执行尚未启用持续征询。');

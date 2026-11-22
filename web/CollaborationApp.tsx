@@ -1,3 +1,4 @@
+import { useComposerMention } from './useComposerMention';
 import { ReplyProcess } from './ReplyProcess';
 import { memberRuntimeDescription } from './member-runtime-description';
 import { ComposerDirectory } from './ComposerDirectory';
@@ -135,7 +136,7 @@ function Settings({ data, saving, onSaveMember, onSaveAccount, onRefresh, onClos
     const selectedModel = modelBinding === 'follow' ? '' : model.trim();
     if (modelRequired && !selectedModel) { setError('API 认证需要填写服务实际支持的模型名称。'); return; }
     try {
-      await onSaveMember({ id: editMember?.id ?? crypto.randomUUID(), name: String(form.get('name')), instructions: String(form.get('instructions')), carrier, accountId: selectedAccountId, model: selectedModel || undefined, effort: modelBinding === 'follow' ? undefined : effort || undefined, accountBinding: binding, modelBinding, aliases: String(form.get('aliases') ?? '').split(/[,，\s]+/).filter(Boolean), revision: editMember?.revision, enabled: form.get('enabled') === 'on' });
+      await onSaveMember({ id: editMember?.id ?? crypto.randomUUID(), name: String(form.get('name')), instructions: String(form.get('instructions')), publicStyle:String(form.get('publicStyle') ?? '').trim(), carrier, accountId: selectedAccountId, model: selectedModel || undefined, effort: modelBinding === 'follow' ? undefined : effort || undefined, accountBinding: binding, modelBinding, aliases: String(form.get('aliases') ?? '').split(/[,，\s]+/).filter(Boolean), revision: editMember?.revision, enabled: form.get('enabled') === 'on' });
       newMember(); setFormRevision(value => value + 1);
     } catch (e) { setError((e as Error).message); }
   }
@@ -157,6 +158,7 @@ function Settings({ data, saving, onSaveMember, onSaveAccount, onRefresh, onClos
       <h3>{editMember ? `编辑 ${editMember.name}` : '添加协作成员'}</h3>
       <label>成员名称<input name="name" required maxLength={60} defaultValue={editMember?.name ?? ''} placeholder="例如：产品分析师" /></label>
       <label>提及别名<input name="aliases" defaultValue={editMember?.aliases?.join(", ") ?? ""} placeholder="用逗号分隔，如 reviewer, 评审" maxLength={328} /></label>
+      <label>公开发言风格<input name="publicStyle" maxLength={500} defaultValue={editMember?.publicStyle ?? ''} placeholder="例如：先给判断，再用一句反问请对方举证" /></label>
       <label>职责与工作方式<textarea name="instructions" rows={4} maxLength={10000} defaultValue={editMember?.instructions ?? ''} placeholder="描述擅长的工作、协作方式和交付要求。" /></label>
       <label>运行时<select value={carrier} onChange={e => selectCarrier(e.target.value as Carrier)}>{Object.entries(carrierNames).map(([id, label]) => <option value={id} key={id}>{label}</option>)}</select></label>
       <label>账户绑定<select value={binding} onChange={e => { setBinding(e.target.value as typeof binding); setModel(''); setEffort(''); }}><option value="override">成员独立账户</option><option value="follow">跟随运行时默认账户</option></select></label>
@@ -317,30 +319,47 @@ function ConversationSettings({ conversation, members, onSave, onClose }: { conv
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const available = members.filter(member => member.enabled && !member.deletedAt || selected.includes(member.id));
-  const toggle = (id: string) => {
-    const next = selected.includes(id) ? selected.filter(value => value !== id) : [...selected, id];
-    setSelected(next); if (!next.includes(defaultMember)) setDefaultMember(next[0] ?? '');
-  };
+  const [query, setQuery] = useState('');
+  const needle = query.trim().toLocaleLowerCase();
+  const visible = available.filter(member => member.name.toLocaleLowerCase().includes(needle));
+  const additions = visible.filter(member => !selected.includes(member.id)).map(member => member.id);
+  const overflow = selected.length + additions.length > MAX_ROOM_MEMBERS;
+  function select(next: string[]) {
+    setSelected(next);
+    if (!next.includes(defaultMember)) setDefaultMember(next[0] ?? '');
+    setError('');
+  }
   const save = async (event: FormEvent) => {
     event.preventDefault(); setBusy(true); setError('');
     try { await onSave(selected, defaultMember); onClose(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   };
-  return <Modal title="会话成员" onClose={busy ? () => {} : onClose}>
+  return <Modal title="选择会话成员" onClose={busy ? () => {} : onClose}>
     <form className="cc-conversation-settings" onSubmit={save}>
-      <fieldset><legend>参与成员 · 已选 {selected.length} / {MAX_ROOM_MEMBERS}</legend>
-        {available.map(member => <label className="cc-checkbox" key={member.id}>
-          <input type="checkbox" checked={selected.includes(member.id)} disabled={busy || !selected.includes(member.id) && selected.length >= MAX_ROOM_MEMBERS} onChange={() => toggle(member.id)} />
+      <input type="search" aria-label="搜索成员名称" placeholder="搜索成员名称" value={query}
+        onChange={event => setQuery(event.target.value)} />
+      <div className="cc-roster-actions">
+        <span aria-live="polite">已选 {selected.length} / {available.length} 位</span>
+        <button type="button" disabled={busy || !additions.length || overflow}
+          onClick={() => select([...selected, ...additions])}>全选当前结果</button>
+        <button type="button" disabled={busy || !selected.length} onClick={() => select([])}>清空</button>
+      </div>
+      {available.length > MAX_ROOM_MEMBERS && <p className="cc-note">每个会话最多 {MAX_ROOM_MEMBERS} 位成员</p>}
+      <div className="cc-roster-grid" role="group" aria-label="参与成员">
+        {visible.map(member => <label className="cc-checkbox" key={member.id}>
+          <input type="checkbox" checked={selected.includes(member.id)} disabled={busy || !selected.includes(member.id) && selected.length >= MAX_ROOM_MEMBERS}
+            onChange={() => select(selected.includes(member.id) ? selected.filter(id => id !== member.id) : [...selected, member.id])} />
           <Avatar member={member} small /><span>{member.name}{!member.enabled && <small> · 已停用</small>}</span>
         </label>)}
-      </fieldset>
-      <label>默认接收成员<select value={defaultMember} onChange={e => setDefaultMember(e.target.value)} required disabled={busy}>
+        {!visible.length && <p role="status">没有匹配的成员</p>}
+      </div>
+      <label>默认接收人<select value={defaultMember} onChange={e => setDefaultMember(e.target.value)} required disabled={busy || !selected.length}>
         {!selected.length && <option value="">请先选择一位成员</option>}
         {members.filter(member => selected.includes(member.id)).map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
       </select></label>
-      <p className="cc-note">直接发送即可开始协作。还没有可延续的对话时，由默认成员先接手。</p>
+      <p className="cc-note">首条消息没有 @ 成员时，由默认接收人先回应。</p>
       {error && <p className="cc-form-error" role="alert">{error}</p>}
       <footer><button type="button" onClick={onClose} disabled={busy}>取消</button>
-        <button className="cc-button-primary" disabled={busy || !selected.length || selected.length > MAX_ROOM_MEMBERS}>{busy ? '保存中…' : '保存会话设置'}</button></footer>
+        <button className="cc-button-primary" disabled={busy || !selected.length || selected.length > MAX_ROOM_MEMBERS}>{busy ? '保存中…' : `确定（${selected.length}）`}</button></footer>
     </form></Modal>;
 }
 
@@ -410,7 +429,7 @@ export default function CollaborationApp() {
   const workspaceSequence = useRef(0);
   const [library, setLibrary] = useState(false);
   const [libraryTarget, setLibraryTarget] = useState<string>();
-  const [mentions, setMentions] = useState(false);
+
   const [query, setQuery] = useState('');
   const [cancelling, setCancelling] = useState<string>();
   const [operating, setOperating] = useState<string>();
@@ -442,7 +461,7 @@ export default function CollaborationApp() {
     if (previous.draft || previous.attachments.length || previous.replyTo || previous.privateTo.length) savedDrafts.current.set(selectedRef.current, previous);
     else savedDrafts.current.delete(selectedRef.current);
     selectedRef.current = id; selectionMade.current = true; requestVersion.current++;
-    setFolderDialog(undefined); setFolderApplying(false); setWorkspaceOpen(false); setConversationSettings(false); setLibrary(false); setLibraryTarget(undefined); setSelected(id); setDetail(undefined); setDraft(''); setPrivateTo([]); setAttachments([]); setReplyTo(undefined); setMentions(false); setSidebar(false); setError(''); setOperationResult('');
+    setFolderDialog(undefined); setFolderApplying(false); setWorkspaceOpen(false); setConversationSettings(false); setLibrary(false); setLibraryTarget(undefined); setSelected(id); setDetail(undefined); setDraft(''); setPrivateTo([]); setAttachments([]); setReplyTo(undefined); setSidebar(false); setError(''); setOperationResult('');
     atBottom.current = true;
     const saved = savedDrafts.current.get(id);
     if (saved) { setDraft(saved.draft); setAttachments(saved.attachments); setPrivateTo(saved.privateTo); setReplyTo(saved.replyTo); savedDrafts.current.delete(id); }
@@ -575,7 +594,7 @@ export default function CollaborationApp() {
       await command(`${API}/conversations/${encodeURIComponent(id)}/messages`, { content, requestId: pending.requestId, attachmentIds, replyTo: pending.replyTo, ...(pending.privateTo.length ? { privateTo: pending.privateTo } : {}) } satisfies SendMessage);
       pendingMessages.current.delete(id); savedDrafts.current.delete(id);
       if(selectedRef.current===id) {
-        setDraft(''); setAttachments([]); setReplyTo(undefined); setMentions(false); atBottom.current=true;
+        setDraft(''); setAttachments([]); setReplyTo(undefined); atBottom.current=true;
       }
       await refresh(); if(selectedRef.current===id) textarea.current?.focus();
     } catch (e) { setError((e as Error).message); } finally { busyComposer.current = false; setSending(false); }
@@ -663,6 +682,8 @@ export default function CollaborationApp() {
   const newRoster:RoomRoster = {memberIds:draftIds,defaultMemberId:draftRoster && draftIds.includes(draftRoster.defaultMemberId) ? draftRoster.defaultMemberId : draftIds[0] ?? ''};
   const roster = selected ? detail?.conversation ?? data?.conversations.find(c=>c.id===selected) : newRoster;
   const availableMembers = eligibleMembers.filter(m=>roster?.memberIds.includes(m.id));
+  const picker = useComposerMention(textarea,draft,setDraft,availableMembers);
+  useEffect(() => { picker.close(); }, [selected, sending, library]);
   const defaultMember = members.find(m => m.id === roster?.defaultMemberId) ?? availableMembers[0];
   const currentPreview = routePreview && routePreview.conversationId === selected && routePreview.content === draft.trim() ? routePreview : undefined;
   const running = detail?.invocations.filter(active) ?? [];
@@ -724,7 +745,7 @@ export default function CollaborationApp() {
   }
   function closeWorkspace() { setWorkspaceOpen(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.cc-workspace-toggle')?.focus()); }
   function openLibrary(versionId?: string) { setLibraryTarget(versionId); setLibrary(true); setSidebar(false); }
-  function mention(member: Member) { setDraft(value => `${value}${value && !/\s$/.test(value) ? ' ' : ''}@${member.name} `); setMentions(false); textarea.current?.focus(); }
+  function mention(member: Member) { setDraft(value => `${value}${value && !/\s$/.test(value) ? ' ' : ''}@${member.name} `); textarea.current?.focus(); }
   return <div className="cc-shell">
     {detail && record && recordRun && <ReplyExecutionRecord key={recordRun.id} detail={detail} run={recordRun}
       onClose={() => setRecord(undefined)} onAudit={() => {
@@ -748,14 +769,31 @@ export default function CollaborationApp() {
         })}{missingMessages.map(response => { const member = members.find(m => m.id === response.memberId); const run = detail?.invocations.find(i => i.id === response.invocationId); const body = response.content || pendingText(run); return <article className="cc-message cc-message-member" key={response.id}><Avatar member={member} /><div className="cc-message-content"><div className="cc-message-meta"><strong>{member?.name ?? '成员'}</strong><time>{date(response.createdAt)}</time>{!run && <Status status={response.status} />}</div>{processFor(run)}<div className={`cc-prose ${!body ? 'cc-prose-pending' : ''}`}>{body ? <AgentMarkdown body={body} events={detail?.evidence} invocationId={run?.id} /> : run?.error || (response.status === 'prepared' ? '已分配输入，准备启动。' : pendingApproval?.invocationId === response.invocationId ? '等待你确认以下操作。' : pendingExports.has(response.invocationId) ? '等待你确认文件导出。' : (run && active(run)) ? '正在执行，等待输出…' : '本次执行没有输出正文。')}</div>{detail && run && <NativeProjectActivity showOperations={false} command={command} refresh={refresh} detail={detail} run={run} cancelling={cancelling === run.id} stop={cancel} />}{detail && run && <ReplyRecordButton detail={detail} run={run} onOpen={() => setRecord({room:detail.conversation.id, runId:run.id})} />}</div></article>; })}
           {detail && data && detail.projectIntents?.map(intent => <WorkbenchPanel key={intent.id} detail={detail} data={data} intent={intent} command={command} refresh={refresh} visible={!library && !settings && !importing && !sidebar} onResolved={() => { if (selectedRef.current === detail.conversation.id) textarea.current?.focus({preventScroll:true}); }} />)}
         </div>}
-      </div><div className="cc-composer-wrap">{(running.length > 0 || waiting.length > 0) && <div className="cc-live-summary"><span className={running.length ? 'cc-pulse' : ''} /><strong>{pendingApproval ? '成员等待你确认项目操作' : pendingDownload ? '测试依赖等待下载授权' : waitingForExport ? '有文件等待导出授权' : running.length ? `${running.map(r => members.find(m => m.id === r.memberId)?.name ?? '成员').join('、')} 正在推进` : '消息等待投递'}</strong>{waiting.length > 0 && <small>{waiting.length} 项待投递</small>}<button onClick={pendingInteraction ? showPendingInteraction : () => openWorkspace('activity')}>{pendingInteraction ? '查看请求' : '查看动态'} <Icon name="chevron" size={12} /></button></div>}<ComposerDirectory data={data} detail={detail} selected={selected} buttonRef={folderButton} disabled={sending || (selected ? !detail || !!detail.conversation.archivedAt || !!detail.conversation.deletedAt : !eligibleMembers.length)} onChoose={choice => void configureFolder(choice)} onMembers={openRoster} memberCount={selected ? availableMembers.length : draftIds.length}><PrivateComposer key={selected ?? 'new-room'} members={availableMembers} selected={privateTo} set={setPrivateTo} disabled={sending || !!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt} /></ComposerDirectory><form className="cc-composer" onSubmit={event => { event.preventDefault(); void send(); }}>{replyTo && <div className="cc-composer-reference">引用：{detail?.messages.find(m => m.id === replyTo)?.content.slice(0, 100) || '原消息附件'}<button type="button" disabled={sending} onClick={() => setReplyTo(undefined)}>取消引用</button></div>}{attachments.map(a => <DraftFile key={a.id} attachment={a} disabled={sending} remove={() => { setAttachments(old => old.filter(x => x.id !== a.id)); textarea.current?.focus(); }} />)}<label htmlFor="cc-message-input" className="cc-visually-hidden">发送消息</label><textarea id="cc-message-input" ref={textarea} rows={1} maxLength={20000} value={draft} disabled={sending || (!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt)} onChange={e => setDraft(e.target.value)} onPaste={e => {
+      </div><div className="cc-composer-wrap">{(running.length > 0 || waiting.length > 0) && <div className="cc-live-summary"><span className={running.length ? 'cc-pulse' : ''} /><strong>{pendingApproval ? '成员等待你确认项目操作' : pendingDownload ? '测试依赖等待下载授权' : waitingForExport ? '有文件等待导出授权' : running.length ? `${running.map(r => members.find(m => m.id === r.memberId)?.name ?? '成员').join('、')} 正在推进` : '消息等待投递'}</strong>{waiting.length > 0 && <small>{waiting.length} 项待投递</small>}<button onClick={pendingInteraction ? showPendingInteraction : () => openWorkspace('activity')}>{pendingInteraction ? '查看请求' : '查看动态'} <Icon name="chevron" size={12} /></button></div>}<ComposerDirectory data={data} detail={detail} selected={selected} buttonRef={folderButton} disabled={sending || (selected ? !detail || !!detail.conversation.archivedAt || !!detail.conversation.deletedAt : !eligibleMembers.length)} onChoose={choice => void configureFolder(choice)} onMembers={openRoster} memberCount={selected ? availableMembers.length : draftIds.length}><PrivateComposer key={selected ?? 'new-room'} members={availableMembers} selected={privateTo} set={setPrivateTo} disabled={sending || !!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt} /></ComposerDirectory><form className="cc-composer" onSubmit={event => { event.preventDefault(); void send(); }}>{replyTo && <div className="cc-composer-reference">引用：{detail?.messages.find(m => m.id === replyTo)?.content.slice(0, 100) || '原消息附件'}<button type="button" disabled={sending} onClick={() => setReplyTo(undefined)}>取消引用</button></div>}{attachments.map(a => <DraftFile key={a.id} attachment={a} disabled={sending} remove={() => { setAttachments(old => old.filter(x => x.id !== a.id)); textarea.current?.focus(); }} />)}<label htmlFor="cc-message-input" className="cc-visually-hidden">发送消息</label><textarea id="cc-message-input" ref={textarea} rows={1} maxLength={20000} value={draft} disabled={sending || (!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt)} aria-autocomplete="list" aria-controls={picker.range ? 'cc-mention-list' : undefined}
+        aria-activedescendant={picker.range && picker.options.length ? 'cc-mention-option-'+picker.current : undefined}
+        onClick={e=>picker.scan(e.currentTarget)} onBlur={()=>picker.close()}
+        onCompositionStart={()=>{picker.composing.current=true;picker.close();}}
+        onCompositionEnd={e=>{picker.composing.current=false;picker.scan(e.currentTarget);}}
+        onKeyUp={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key))picker.scan(e.currentTarget);}}
+        onChange={e => {setDraft(e.target.value);picker.scan(e.currentTarget);}} onPaste={e => {
         const files = Array.from(e.clipboardData.files);
         if (files.length) { e.preventDefault(); void upload(files); }
-      }} placeholder={selected ? '继续讨论，或 @成员邀请协作…' : '描述你想完成的事…'} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); void send(); } }} /><div className="cc-composer-bottom"><div className="cc-mention-wrap" onBlur={event=>{
-        if(!event.currentTarget.contains(event.relatedTarget))setMentions(false);
-      }} onKeyDown={event=>{
-        if(event.key==='Escape' && mentions) {event.preventDefault();setMentions(false);event.currentTarget.querySelector('button')?.focus();}
-      }}><button type="button" className="cc-mention-button" onClick={() => setMentions(value => !value)} aria-label="提及成员" aria-expanded={mentions} disabled={sending}>@</button>{mentions && <div className="cc-mention-menu"><small>邀请成员参与</small>{availableMembers.map(m => <button type="button" key={m.id} onClick={() => mention(m)}><Avatar member={m} small /><strong>{m.name}</strong><small>{carrierNames[m.carrier]}</small></button>)}</div>}</div><label className="cc-upload-button">＋ 附件<input aria-label="添加图片或文本附件" type="file" multiple accept={attachmentAccept} disabled={sending || (!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt)} onChange={e => { void upload(Array.from(e.target.files ?? [])); e.target.value = ''; }} /></label><span className="cc-composer-hint">Enter 发送 · Shift + Enter 换行</span><button className="cc-send-button" type="submit" disabled={(!draft.trim() && !attachments.length) || (!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt) || sending || !data || (!selected && !availableMembers.length)} aria-label={sending ? '正在发送' : '发送消息'}>{sending ? <span className="cc-send-loading" /> : <Icon name="send" size={19} />}</button></div></form>
+      }} placeholder={selected ? '继续讨论，或 @成员邀请协作…' : '描述你想完成的事…'} onKeyDown={event => {
+        if (!picker.handleKey(event) && event.key==='Enter' && !event.shiftKey) {event.preventDefault();void send();}
+      }} />
+      {picker.range && <div className="cc-mention-menu cc-inline-mentions">
+        <small>房间成员 · {picker.options.length}</small>
+        <div id="cc-mention-list" role="listbox" aria-label="选择要提及的成员">{picker.options.map((m,index)=>
+          <button key={m.id} id={'cc-mention-option-'+index} role="option" aria-selected={index===picker.current} tabIndex={-1}
+            type="button" onMouseDown={e=>e.preventDefault()} onClick={()=>picker.select(m)}>
+            <Avatar member={m} small /><strong>{m.name}</strong><small>{carrierNames[m.carrier]}</small>
+          </button>)}</div>
+        {!picker.options.length && <p role="status">没有匹配的成员</p>}
+        <small className="cc-mention-keys">↑ ↓ 选择　Enter 确认　Esc 收起</small>
+      </div>}
+      <div className="cc-composer-bottom"><div className="cc-mention-wrap"><button type="button" className="cc-mention-button"
+        onMouseDown={e=>e.preventDefault()} onClick={picker.toolbar} aria-label="提及成员" aria-expanded={!!picker.range}
+        disabled={sending || !!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt}>@</button></div><label className="cc-upload-button">＋ 附件<input aria-label="添加图片或文本附件" type="file" multiple accept={attachmentAccept} disabled={sending || (!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt)} onChange={e => { void upload(Array.from(e.target.files ?? [])); e.target.value = ''; }} /></label><span className="cc-composer-hint">Enter 发送 · Shift + Enter 换行</span><button className="cc-send-button" type="submit" disabled={(!draft.trim() && !attachments.length) || (!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt) || sending || !data || (!selected && !availableMembers.length)} aria-label={sending ? '正在发送' : '发送消息'}>{sending ? <span className="cc-send-loading" /> : <Icon name="send" size={19} />}</button></div></form>
       <div className="cc-route-preview" aria-live="polite" aria-atomic="true"
         aria-busy={Boolean(selected && draft.trim() && !privateTo.length && !sending && !currentPreview)} tabIndex={0}>
         {privateTo.length ? <span>仅发送给 {privateTo.map(id => members.find(m => m.id === id)?.name ?? id).join('、')}</span>

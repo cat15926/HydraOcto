@@ -7,6 +7,7 @@ import { projectReviewTools } from './project-review-tools.js';
 import { createHash } from 'node:crypto';
 import type { CollaborationInvocation, ConversationMessage, DispatchBatch, HistorySourceResponsibility, InputManifestItem, Member, SourceWork, OrdinaryTask, ArtifactReview, MemorySnapshot, MessageVisibility } from '../../shared/collaboration.js';
 import { AppError } from '../store.js';
+import { statementAudienceHint } from './visibility.js';
 
 export const CONTEXT_POLICY_VERSION = 'bounded-public-context-v1';
 export const CONTEXT_RENDER_VERSION = 'platform-input-json-v1';
@@ -96,10 +97,10 @@ export function assembleContext(input: ContextInput): ContextAssembly {
   const continuation = supportsContinuation(obligationScope);
   const seenMembers = new Set<string>();
   const roster = input.roster.filter(member => (!isolated || member.id === invocation.memberId) && !seenMembers.has(member.id) && !!seenMembers.add(member.id)).map(member => {
-    const instructions = member.instructions.slice(0, 400);
+    const instructions = (input.memberContext?.statementSourceId ? member.publicStyle ?? '' : member.instructions).slice(0,400);
     items.push({ kind: 'roster', reference: `member:${member.id}`, representation: instructions.length === member.instructions.length ? 'full' : 'partial', ...(instructions.length < member.instructions.length ? { reason: 'directory_description_limit' } : {}), characters: instructions.length, complete: instructions.length === member.instructions.length });
     if (isolated) return {id:member.id,name:member.name,responsibilities:instructions,enabled:member.enabled,
-      authorizedTools:player?['game_read','game_act']:member.id===invocation.memberId?memberContextTools(personalMode).map(t=>t.name):[]};
+      authorizedTools:player?['game_read','game_act']:member.id===invocation.memberId?memberContextTools(personalMode,input.memberContext?.statementReturn).map(t=>t.name):[]};
     return { id: member.id, name: member.name, responsibilities: instructions, enabled: member.enabled, authorizedTools: source.projectReview ? (member.id === invocation.memberId ? [...projectReviewTools(source.projectReview).map(tool => tool.name), ...obligations] : []) : [...AUTHORIZED_COLLABORATION_TOOLS, ...(member.id===invocation.memberId?memberContextTools(input.memberContext?.mode).map(t=>t.name):[]), ...(member.id === invocation.memberId ? [...obligations, ...coordinationTools] : []), ...(input.taskPolicy ? ['task_list', 'task_create', 'task_update', 'task_handoff'] : []), ...(input.artifactPolicy ? ['artifact_list', 'artifact_read', 'artifact_propose', 'review_request', 'review_submit', 'user_question'] : []), ...(input.cooperationPolicy ? ['conversation_pending', 'conversation_read', 'multi_mention'] : []), ...(input.crossPolicy ? ['cross_routes','cross_send','action_list','action_create','action_candidate','action_return','action_wait'] : []), ...(input.memorySnapshot ? ['memory_read', 'memory_propose', 'material_search'] : [])].filter(tool => !restricted || ['workspace_list', 'workspace_read', 'user_question', 'conversation_pending', 'conversation_read', 'memory_read', 'memory_propose', 'material_search'].includes(tool)) };
   });
   if (caller) items.push({ kind: 'caller', reference: `invocation:${caller.invocationId}`, representation: 'full', characters: 0, complete: true });
@@ -162,34 +163,38 @@ export function assembleContext(input: ContextInput): ContextAssembly {
     ? '\n用户要求逐项引用原始记录。能当场答完可直接交付完整 JSON 数组。需要同伴回报或持续跟进时，请先用 obligation_open 登记原委托，最后以 obligation_deliver.summary 登记完整正文。每项的 '+input.itemEvidenceField+' 都应包含原始委托或其文本附件中、与该判断有关的记录编号。若记录明确限定适用范围，可引用该记录说明边界。某项确实没有相关记录时，用同一工具仅传 obligationId 和 missingEvidence，说明缺哪一项的哪份依据，保留原委托待补证。\n'+namesHint : '';
   const exactTextHint=input.finalTextPolicy && obligations.includes('obligation_deliver')
     ? '\n交付时把用户要收到的完整正文填入 obligation_deliver.summary；普通主委托默认使用该原文。用户要求特定格式时设 publication=exact，逐项列出用户要求的依据，没有依据就说明缺口。平台在成功退出并核验完成后原样交付，无需重新抄写。若有更正，应在登记前完成。需另外附注时可选 publication=reply，并把登记摘要原样列入最终发言。\n' : '';
+  const openingHint=input.roomRuleTurn?.kind==='host' && input.roomRuleTurn.openingPolicy==='receipt-v1'
+    ? '\n你已收到实际主持委托。首次开局先调用 obligation_open 建立主委托，接回时用 obligation_list 取回原 obligationId。用同一个 obligationId 调用 game_open 取得真实规则和当前阶段，再用 game_read 核对 missing，调用 multi_mention 将首轮行动发给这些成员的实际 ID。征询成功后结束本轮。席位已经由房间成员组成，观众无需入席或转发；只依据规则工具回执向观众说明进展。已开局则按当前阶段推进。\n' : '';
   const coordinationHint = input.coordinationPolicy
     ? '\n多人意见有最低人数、截止时间或异议核查约定时，从原委托调用 opinion_open。受邀评审用 opinion_submit 登记意见，负责人用 opinion_read 核对意见版本并锁定，按约定核查异议后决定；达到人数不能自动结案。制作依赖多份资料的交付时，用 package_ 工具将原委托、实际使用的资料版本和交付验收关联起来。资料改版时只重验受影响的产物，然后再汇编交付。\n' + (input.packageReplyReceipt ? '资料包交付时，若 obligation_deliver 返回 finalReplyMarker，优先把它原样放在最终公开答复的独立一行，可在上下行补充说明。平台会当场展开已登记的 summary。也可直接逐字贴回摘要，宜写简短。\n' : '') : '';
   const handoffHint = obligations.includes('obligation_handoff')
     ? '将整项委托交班时，直接调用 obligation_handoff，传原委托的 obligationId、候选成员 targetMemberId 及交班说明 reason。上一步 obligation_open 已建立所需任务。收到邀请已登记的回执后结束本轮；候选人拒绝会将原因送回给你，只有对方签收且原执行释放后才转移责任。\n' : '';
   const waitHint = continuation ? '按时接回用 obligation_wait 的 kind=timer，以 deadline 指定唤醒时刻、condition 说明到时应做什么；等待具体事件用 kind=event，注明事件及截止时间。登记成功后结束本轮。\n' : '';
   const personal = input.memberContext;
+  const statementAudience = input.memberContext?.statementSourceId ? statementAudienceHint(source.visibility) : '';
   let workRecord = '';
   if (personal) {
     const material = visibleMemberRecord(personal);
     for (const factor of personal.factors) items.push({kind:'factor',reference:personal.mode === 'private' ? 'factor:'+factor.id+'@'+factor.version : 'authorized-expression',representation:'full',characters:factor.content.length,complete:true});
     for (const row of personal.obligations) items.push({kind:'obligation',reference:'obligation:'+row.id+'@'+row.revision,representation:'full',characters:row.goal.length,complete:true,visibilityOnly:true});
     workRecord = '\n本房间内已授权的工作记录：'+JSON.stringify(material)+'\n';
-    workRecord += personal.mode === 'private'
-      ? '本次为个人工作。用 member_note_write 保存需要下次恢复的简短笔记，若观察中带 expressionOptions，独立判断后调用 member_expression_select，传 observationId 和从 1 开始的 choice 来选择自己准备公开的说法。本轮回复只在当前私密范围内可用。\n'
+    workRecord += personal.statementReturn ? '你正在私下读取限定回报。需要继续执行原公开委托时调用 member_resume_original，无需传参，然后结束本轮。平台将以原用户请求和原授权另起公开执行，私密正文仅在本次接回使用。' : personal.mode === 'private'
+      ? '本次为个人工作。用 member_note_write 保存需要下次恢复的简短笔记，若观察中带 expressionOptions，独立判断后调用 member_expression_select，传 observationId 和从 1 开始的 choice 来选择自己同意向获准受众表达的说法。本轮回复只在当前私密范围内可用。\n'
+      : statementAudience ? '本次回报只使用获准向上述成员披露的材料。'
       : '公开表达仅使用本次收到的已授权材料。工作记录中的其他待办是背景，请按本轮委托行动。\n';
   }
   const publicStatementHint = canRequestPublicStatement(source)
-    ? '\n若发言需要依据成员的个人资料，请调用 collaboration_request，指定一名成员（可选自己）并设置 publicStatement=true，另起一次只使用获准观点的公开发言。普通求助、征询、回报和正式交付继续使用各自工具。\n'
+    ? '\n若发言需要依据成员的个人资料，请调用 collaboration_request，指定一名成员（可选自己）并设置 publicStatement=true，另起一次只使用获准观点的发言。限定回报请用 statementTo 写明发言者与你，接回时可选择继续原公开委托；项目执行邀请限定回报时必须指定受众。普通求助、征询、回报和正式交付继续使用各自工具。\n'
     : '';
   const renderPersonal = (messages: ContextInput['history']) => [
-    invocation.member.instructions,
-    player ? '本次为房间内单独授权的行动。先用 game_read 读本席身份和本阶段允许的资料；根据房内约定和自己的判断用 game_act 登记选择后结束本轮。' : personalMode === 'private' ? '本次为个人工作，由平台在本房间为你恢复。' : '本次在公开会话发言。你可以用自己的措辞表达下列观点，只可使用已经批准公开的表述和本次公开对话。',
-    JSON.stringify({memberId:invocation.memberId, source:brief.source, participant:roster[0], batch:brief.batch}),
+    personal?.statementSourceId ? (invocation.member.publicStyle ?? '') : invocation.member.instructions,
+    player ? '本次为房间内单独授权的行动。先用 game_read 读本席身份和本阶段允许的资料；根据房内约定和自己的判断用 game_act 登记选择后结束本轮。' : personalMode === 'private' ? '本次为个人工作，由平台在本房间为你恢复。' : statementAudience ? statementAudience + '请用自己的措辞向他们回报。' : '本次在公开会话发言。你可以用自己的措辞表达下列观点，只可使用已经批准公开的表述和本次公开对话。',
+    personal?.statementSourceId ? JSON.stringify({memberId:invocation.memberId,name:invocation.member.name}) : JSON.stringify({memberId:invocation.memberId, source:brief.source, participant:roster[0], batch:brief.batch}),
     workRecord,
-    ...messages.map(m => JSON.stringify({messageId:m.id, sourceId:m.sourceId, author:m.author, memberId:m.memberId, ...backgroundResponsibility(m), content:m.content})),
+    ...messages.map(m => JSON.stringify({messageId:m.id, author:m.author, memberId:m.memberId, ...(!personal?.statementSourceId && {sourceId:m.sourceId,...backgroundResponsibility(m)}), content:m.content})),
     '本次准确请求：' + JSON.stringify({sourceId:source.id, revision:source.revision, content:source.content}),
   ].join('\n');
-  const render = (messages: ContextInput['history']) => isolated ? renderPersonal(messages) : (reviewerPrompt || prefix + researchHint + browserHint + deliveryHint + writerHint + (input.mayRunProjectNpmTest ? authorTestHint : '') + (input.mayExportProjectFile ? '\n用户要求把文稿保存到项目外时，在项目内生成文件，再用 project_export_request 指定源文件相对路径。收到平台写入回执后才能报告导出成功。\n' : '')) + obligationHint + evidenceHint + exactTextHint + itemEvidenceHint + externalHint + coordinationHint + handoffHint + waitHint + publicStatementHint + workRecord + messages.map(message => JSON.stringify({ messageId: message.id, author: message.author, memberId: message.memberId, sourceId: message.sourceId, ...backgroundResponsibility(message), content: message.content })).join('\n') + (review ? '\n本轮评审问题：'+JSON.stringify(source.content) : suffix);
+  const render = (messages: ContextInput['history']) => isolated ? renderPersonal(messages) : (reviewerPrompt || prefix + researchHint + browserHint + deliveryHint + writerHint + (input.mayRunProjectNpmTest ? authorTestHint : '') + (input.mayExportProjectFile ? '\n用户要求把文稿保存到项目外时，在项目内生成文件，再用 project_export_request 指定源文件相对路径。收到平台写入回执后才能报告导出成功。\n' : '')) + obligationHint + evidenceHint + exactTextHint + itemEvidenceHint + externalHint + coordinationHint + openingHint + handoffHint + waitHint + publicStatementHint + workRecord + messages.map(message => JSON.stringify({ messageId: message.id, author: message.author, memberId: message.memberId, sourceId: message.sourceId, ...backgroundResponsibility(message), content: message.content })).join('\n') + (review ? '\n本轮评审问题：'+JSON.stringify(source.content) : suffix);
   if (estimate(render([])) > limit) throw new AppError(422, personal ? '本轮请求与必须完整提供的成员资料超出上下文预算。请缩短请求或撤回不再需要的资料后重试。' : '本次完整请求及必要身份超过上下文预算；请缩短请求或调整预算，平台未静默裁剪请求。', 'context_budget_exceeded');
   const candidates: ContextInput['history'] = [];
   const seen = new Set<string>();
@@ -214,5 +219,5 @@ export function assembleContext(input: ContextInput): ContextAssembly {
   }
   items.push({ kind: 'request', reference: `source:${source.id}@${source.revision}`, representation: 'full', characters: source.content.length, complete: true });
   const prompt = render(selected);
-  return { prompt, renderDigest: digest(prompt), renderVersion: namesHint ? 'room-exact-item-names-v1' : itemEvidenceHint ? 'room-item-evidence-v1' : exactTextHint ? 'room-exact-delivery-v1' : evidenceHint ? 'room-grounded-delivery-v1' : input.packageReplyReceipt && coordinationHint ? 'room-package-reply-v1' : coordinationHint ? 'room-decision-material-v1' : handoffHint ? 'room-obligation-handoff-v2' : personal ? 'room-member-context-v1' : continuation ? 'room-continuation-input-v1' : obligations.length ? 'room-obligations-input-v1' : input.memorySnapshot ? 'platform-visible-input-v5' : input.cooperationPolicy ? 'platform-input-json-cooperation-v4' : input.artifactPolicy ? 'platform-input-json-artifacts-v3' : input.taskPolicy ? 'platform-input-json-tasks-v2' : CONTEXT_RENDER_VERSION, policyVersion: input.memorySnapshot ? 'bounded-visible-context-v5' : input.cooperationPolicy ? 'bounded-public-context-cooperation-v4' : input.artifactPolicy ? 'bounded-public-context-artifacts-v3' : input.taskPolicy ? 'bounded-public-context-tasks-v2' : CONTEXT_POLICY_VERSION, digestStage: 'platform_prompt', items, budget: { maxEstimatedTokens: limit, usedEstimatedTokens: estimate(prompt), method: CONTEXT_BUDGET_METHOD }, ...(caller ? { caller } : {}) };
+  return { prompt, renderDigest: digest(prompt), renderVersion: openingHint ? 'room-host-receipt-v1' : namesHint ? 'room-exact-item-names-v1' : itemEvidenceHint ? 'room-item-evidence-v1' : exactTextHint ? 'room-exact-delivery-v1' : evidenceHint ? 'room-grounded-delivery-v1' : input.packageReplyReceipt && coordinationHint ? 'room-package-reply-v1' : coordinationHint ? 'room-decision-material-v1' : handoffHint ? 'room-obligation-handoff-v2' : personal ? 'room-member-context-v1' : continuation ? 'room-continuation-input-v1' : obligations.length ? 'room-obligations-input-v1' : input.memorySnapshot ? 'platform-visible-input-v5' : input.cooperationPolicy ? 'platform-input-json-cooperation-v4' : input.artifactPolicy ? 'platform-input-json-artifacts-v3' : input.taskPolicy ? 'platform-input-json-tasks-v2' : CONTEXT_RENDER_VERSION, policyVersion: input.memorySnapshot ? 'bounded-visible-context-v5' : input.cooperationPolicy ? 'bounded-public-context-cooperation-v4' : input.artifactPolicy ? 'bounded-public-context-artifacts-v3' : input.taskPolicy ? 'bounded-public-context-tasks-v2' : CONTEXT_POLICY_VERSION, digestStage: 'platform_prompt', items, budget: { maxEstimatedTokens: limit, usedEstimatedTokens: estimate(prompt), method: CONTEXT_BUDGET_METHOD }, ...(caller ? { caller } : {}) };
 }

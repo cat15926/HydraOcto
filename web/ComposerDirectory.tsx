@@ -39,6 +39,7 @@ export function ComposerDirectory({ data, detail, selected, disabled, buttonRef,
     close(true); onChoose({id:crypto.randomUUID(), ...choice});
   }
   return <div className="cc-composer-context">
+    <button type="button" className="cc-composer-members" aria-haspopup="dialog" disabled={disabled} onClick={event => onMembers(event.currentTarget)} aria-label={selected ? '设置会话成员与默认成员' : '选择新会话成员与默认成员'}><WorkspaceIcon name="people" /><span className="cc-members-label">会话成员 · </span>{memberCount}</button>
     <div ref={root} className="cc-directory" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }} onKeyDown={event => {
       if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); close(true); }
       if (open && ['ArrowDown','ArrowUp','Home','End'].includes(event.key)) {
@@ -66,6 +67,6 @@ export function ComposerDirectory({ data, detail, selected, disabled, buttonRef,
       </div>}
     </div>
     {children}
-    <button type="button" className="cc-composer-members" disabled={disabled} onClick={event => onMembers(event.currentTarget)} aria-label={selected ? '设置会话成员与默认成员' : '选择新会话成员与默认成员'}><WorkspaceIcon name="people" /><span className="cc-members-label">成员 · </span>{memberCount}</button>
+
   </div>;
 }

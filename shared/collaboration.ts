@@ -19,7 +19,7 @@ export interface CollaborationAccount {
   auth: 'cli' | 'api'; apiKeyEnv?: string; baseUrl?: string; revision?: number; deletedAt?: string;
 }
 export interface Member {
-  id: string; name: string; instructions: string; carrier: Carrier; accountId: string;
+  id: string; name: string; instructions: string; publicStyle?:string; carrier: Carrier; accountId: string;
   model?: string; enabled: boolean; revision?: number; aliases?: string[]; deletedAt?: string;
   accountBinding?: 'follow' | 'override'; modelBinding?: 'follow' | 'override'; effort?: string;
 }
@@ -68,6 +68,8 @@ export interface ProjectReviewCheck {
 export type MemberContextMode = 'private' | 'public';
 export type RuntimeMemberContextMode = MemberContextMode | 'writing';
 export interface MemberContextSnapshot {
+  statementSourceId?: string;
+  statementReturn?:true;
   publicStatement?: true;
   mode: MemberContextMode;
   instanceId: string;
@@ -76,11 +78,12 @@ export interface MemberContextSnapshot {
   factors: Pick<import('./factors.js').FactorView, 'id' | 'version' | 'kind' | 'content' | 'parentIds' | 'sourceRef' | 'issuer' | 'expressionOptions'>[];
   obligations: {id:string; revision:number; goal:string; state:string; wait?:string}[];
 }
-export type RoomRuleTurn = ({ kind:'host'; publicationPolicy?:'room-root-v1' } | { kind:'player'; gameId:string; epoch:number }) & {
+export type RoomRuleTurn = ({ kind:'host'; openingPolicy?:'receipt-v1'; speechPolicy?:'invitation-v1'; publicationPolicy?:'room-root-v1' } | { kind:'player'; gameId:string; epoch:number }) & {
   /** New room sources may pass this policy to the private actions they actually authorize. */
   requestPolicy?: 'claude-header-v1';
 };
 export interface SourceWork {
+  expressionPolicy?: 'invitation-v1';
   publicStatement?: true;
   memberContextPolicy?: 'member-context-v1';
   continuationPolicy?: 'durable-v1';
@@ -508,6 +511,7 @@ export interface RuntimeEvent {
 export interface RuntimeRequest {
   mayRequestPublicStatement?: true;
   memberContextMode?: RuntimeMemberContextMode;
+  statementReturn?:true;
   obligationPolicy?: boolean;
   continuationPolicy?: 'durable-v1';
   handoffPolicy?: HandoffPolicy;

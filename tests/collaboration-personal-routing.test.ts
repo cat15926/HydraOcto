@@ -130,6 +130,11 @@ for (const sender of ['codex','claude']) {
       const deliveries=h.store.detail(h.room).deliveries.filter(d=>d.sourceId===sources[0]!.id);
       assert.equal(deliveries.length,1);
       h.finish(id);
+      const decision=h.start();
+      assert.equal(h.store.contract(decision).memberContext?.mode,'private');
+      const observation=h.store.contract(decision).memberContext!.factors.find(f=>f.expressionOptions?.includes(choice.approved))!;
+      memberContextTool(h.store,decision,'member_expression_select',{observationId:observation.id,choice:observation.expressionOptions!.indexOf(choice.approved)+1},'choose-for-invite');
+      h.finish(decision);
       const speech=h.start();
       assert.equal(h.store.invocation(speech).memberId,'claude');
       const speechRequest=h.request(speech);
@@ -140,6 +145,10 @@ for (const sender of ['codex','claude']) {
       for(const marker of choice.hidden) assert.ok(!visible.includes(marker));
       await assert.rejects(executeTool(speechRequest,'collaboration_request',args,'loop'));
       h.finish(speech);
+      const callback=h.start();
+      assert.equal(h.store.invocation(callback).memberId,sender);
+      assert.equal(h.store.visibility.primary(callback).parentInvocationId,speech);
+      h.finish(callback);
       assert.equal(h.store.admitNext(),undefined);
     } finally { h.db.close(); }
   });
@@ -173,3 +182,24 @@ for (const state of ['private','project','unaccepted','cancelled','retired','gro
     } finally { h.db.close(); rmSync(workspace,{recursive:true,force:true}); }
   });
 }
+
+test('a private report can resume an approved project using only its original grant and public request',()=>{
+ const path=mkdtempSync(join(tmpdir(),'statement-project-')),h=fixture(path);
+ try{
+  const privateClaim='限研发阅读的分析结果';
+  h.store.factors.issue(h.room,{requestId:'case',memberId:'claude',content:'日志原件',publicExpression:privateClaim,disclosureTo:['codex','claude']});
+  const preview=h.store.workbench.previewWorkspace(h.room,{path,mode:'project-work'});h.store.workbench.applyPreview({previewId:preview.id,requestId:'apply'},h.room);
+  h.store.projects.submit(h.room,{requestId:'project',content:'@Codex 请修复本项目订单编号的排序。'});
+  const author=h.start();assert(h.store.contract(author).projectWork);
+  h.store.requestCollaboration(author,'test',{targets:['claude'],content:'请独立评估',publicStatement:true,statementTo:['claude','codex']});
+  h.finish(author);
+  const writer=h.start();assert.equal(runtimeMemberContextMode(h.store.contract(writer).memberContext),'writing');
+  h.finish(writer,privateClaim);
+  const callback=h.start();assert(h.store.prompt(callback).includes(privateClaim));assert(!h.store.contract(callback).projectWork);
+  memberContextTool(h.store,callback,'member_resume_original',{},'resume');h.finish(callback);
+  const again=h.start(),contract=h.store.contract(again);
+  assert.equal(contract.projectWork,true);assert.equal(contract.workspaceGrant!.revision,h.store.contract(author).workspaceGrant!.revision);
+  assert(!h.store.prompt(again).includes(privateClaim));assert(!h.store.prompt(again).includes('日志原件'));
+  h.finish(again);
+ }finally{h.db.close();rmSync(path,{recursive:true,force:true});}
+});

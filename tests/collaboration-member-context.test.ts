@@ -63,9 +63,19 @@ test('only the private actor may choose from its frozen authorized wording; open
     assert.ok('expressionId' in selection);
     store.recordEvidence(id,{kind:'process_exit',detail:{confirmed:true,code:0}});
     store.finish(id,'succeeded','secret-observation');
-    const next = begin(false);
+    const preparation = begin(false);
+    assert.equal(store.contract(preparation).memberContext!.mode,'private');
+    memberContextTool(store,preparation,'member_expression_select',{observationId:factorId,choice:2},'for-this-invitation');
+    store.recordEvidence(preparation,{kind:'process_exit',detail:{confirmed:true,code:0}});
+    store.finish(preparation,'succeeded','secret-observation');
+    const next=store.admitNext()!.invocations[0]!.id;
+    store.startInvocation(next);
+    store.recordEvidence(next,{kind:'accepted',detail:{}});
+
     assert.throws(()=>memberContextTool(store,next,'member_expression_select',{observationId:factorId,choice:1},'public'));
     const projection = JSON.stringify([store.prompt(next), memberContextTool(store,next,'member_context_read',{},'opened')]);
+    assert(store.prompt(next).includes('本次在公开会话发言'));
+    assert(!store.prompt(next).includes('本次发言的接收成员为'));
     assert.ok(projection.includes(options[1]!));
     for (const marker of [options[0]!, 'secret-observation',factorId,selection.expressionId]) assert.ok(!projection.includes(marker));
   } finally {owner.close();}
@@ -251,4 +261,137 @@ test('private work denies native/host tools and cannot be submitted to an unisol
   assert.deepEqual(runtimeTools(writing).map(t=>t.name),['member_context_read']);
   await assert.rejects(executeTool(writing,'collaboration_request',{targets:['other'],content:'test'},'no-forward'));
   await assert.rejects(runtime.invoke({...writing,nativeSessionId:'old-public-session'}),/受限发言/);
+});
+
+test('five successive invitations isolate stance, style, receipts and drafts across reopen',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'statement-reopen-')),path=join(dir,'state.sqlite');
+  let db=new Store(path), store=new CollaborationStore(db);
+  try{
+    const actor=store.members().find(m=>m.id==='claude')!;
+    store.saveMember({...actor,instructions:'INTERNAL-IDENTITY-MARK',publicStyle:'先提问，再陈述结论'});
+    const room=store.create({title:'辩论',memberIds:['claude','codex'],defaultMemberId:'claude',requestId:'room'}).conversation.id;
+    const raw='备稿-'+randomUUID(),opts=['建议采用方案甲','建议采用方案乙'];
+    const {factorId}=store.factors.issue(room,{requestId:'grant',memberId:'claude',content:raw,expressionOptions:opts});
+    const begin=()=>{
+      const run=store.admitNext()!.invocations[0]!;
+      store.startInvocation(run.id);
+      store.recordEvidence(run.id,{kind:'accepted',detail:{}});
+      return run.id;
+    };
+    const end=(id:string,content:string)=>{
+      store.recordEvidence(id,{kind:'process_exit',detail:{confirmed:true}});
+      store.finish(id,'succeeded',content);
+    };
+    let previous='';
+    for(let round=1;round<=5;round++){
+      const request={requestId:'round-'+round,content:'请陈述第'+round+'轮观点',publicStatementFor:'claude'};
+      const invite=store.send(room,request).source.id;
+      const decision=begin();
+      assert(store.prompt(decision).includes(raw));
+      const choice=round%2+1;
+      memberContextTool(store,decision,'member_expression_select',{observationId:factorId,choice},'select');
+      assert.throws(()=>memberContextTool(store,decision,'member_expression_select',{observationId:factorId,choice:3-choice},'conflict'));
+      end(decision,raw);
+      if(round===2){db.close();db=new Store(path);store=new CollaborationStore(db);}
+      const writer=begin(),record=memberContextTool(store,writer,'member_context_read',{},'read');
+      assert.deepEqual(record,{factors:[{kind:'expression',content:opts[choice-1]}],obligations:[]});
+      const prompt=store.prompt(writer);
+      assert(prompt.includes('先提问，再陈述结论'));
+      assert(!prompt.includes('INTERNAL-IDENTITY-MARK') && !prompt.includes(raw) && !prompt.includes(factorId));
+      if(previous)assert(prompt.includes(previous));
+      previous='第'+round+'轮原话：'+opts[choice-1];
+      store.recordEvidence(writer,{kind:'text',detail:{text:'未发布草稿'}});
+      end(writer,previous);
+      const receipt=store.factors.statementReceipt(invite)!;
+      assert.equal(store.visibility.observer(room).messages.find(m=>m.id===receipt.message_id)?.content,previous);
+      store.finish(writer,'succeeded',previous);
+      assert.equal(store.send(room,request).source.id,invite);
+      assert.equal(store.admitNext(),undefined);
+    }
+    const exposed=JSON.stringify([store.visibility.observer(room),store.detail(room).evidence]);
+    for(const marker of [raw,factorId,'未发布草稿'])assert(!exposed.includes(marker));
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM cc_statement_receipts').get()!.n,5);
+  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('a recipient-limited engineering conclusion cannot be published to the room, and revocation fences a running writer',()=>{
+  const db=new Store(':memory:');
+  try{
+    const s=new CollaborationStore(db);
+    const room=s.create({title:'缺陷复核',memberIds:['claude','codex'],defaultMemberId:'claude',requestId:'room'}).conversation.id;
+    const claim='只向研发披露的测试结果',raw='客户原始日志-'+randomUUID();
+    const {factorId}=s.factors.issue(room,{requestId:'grant',memberId:'claude',content:raw,publicExpression:claim,disclosureTo:['claude','codex']});
+    const begin=(restricted:boolean)=>{
+      s.send(room,{requestId:randomUUID(),content:'汇报测试结论',publicStatementFor:'claude',...(restricted && {privateTo:['claude','codex']})});
+      const {id}=s.admitNext()!.invocations[0]!;
+      s.startInvocation(id);s.recordEvidence(id,{kind:'accepted',detail:{}});
+      return id;
+    };
+    const finish=(id:string,text:string)=>{s.recordEvidence(id,{kind:'process_exit',detail:{confirmed:true}});s.finish(id,'succeeded',text);};
+    const scoped=begin(true);
+    assert(s.prompt(scoped).includes(claim));assert(!s.prompt(scoped).includes(raw));
+    finish(scoped,claim);
+    const publicId=begin(false);
+    assert(!s.prompt(publicId).includes(claim));finish(publicId,'暂不披露');
+    assert(!JSON.stringify(s.visibility.observer(room)).includes(claim));
+    const revoked=begin(true);s.factors.revoke(room,{requestId:'revoke',factorId});
+    assert.throws(()=>finish(revoked,claim),/授权/);
+    assert.equal(s.factors.statementReceipt(s.visibility.primary(revoked).id),undefined);
+  }finally{db.close();}
+});
+
+test('a failed speaker retries the same invitation after restart; the callback survives a second restart',()=>{
+ const directory=mkdtempSync(join(tmpdir(),'statement-retry-')),path=join(directory,'state.sqlite');
+ let db=new Store(path),s=new CollaborationStore(db);
+ const restart=()=>{db.close();db=new Store(path);s=new CollaborationStore(db);};
+ try{
+  const cid=s.create({title:'日志复核',memberIds:['claude','codex'],defaultMemberId:'codex',requestId:'room'}).conversation.id;
+  const raw='日志-'+randomUUID(),options=['版本 B 通过验证','需要提供新版样本'];
+  const {factorId}=s.factors.issue(cid,{requestId:'logs',memberId:'claude',content:raw,expressionOptions:options,disclosureTo:['claude','codex']});
+  const begin=()=>{const id=s.admitNext()!.invocations[0]!.id;s.startInvocation(id);s.recordEvidence(id,{kind:'accepted',detail:{}});return id;};
+  const finish=(id:string,status:'failed'|'succeeded',text:string)=>{
+    s.recordEvidence(id,{kind:'process_exit',detail:{code:status==='failed'?1:0,confirmed:true}});s.finish(id,status,text);
+  };
+  s.send(cid,{requestId:'issue',content:'请安排测试员复核后向我汇报。'});const owner=begin();
+  const obligation=s.obligations.tool(owner,'obligation_open',{goal:'修复并公开交付'},'open').obligation;
+  const invite=s.requestCollaboration(owner,'ask',{content:'请只向研发同事报告获准的结论。',targets:['claude'],publicStatement:true,statementTo:['codex','claude']});
+  finish(owner,'succeeded','已邀请测试员。');
+  const audienceHint = '本次发言的接收成员为 ["claude","codex"]。';
+  // Persist a preparation using the previous writer's format before admission.
+  const pending = s.db.prepare('SELECT decision_source FROM cc_statement_preparations WHERE invitation=?').get(invite.sourceId)!;
+  const readPending = () => String(s.db.prepare('SELECT value FROM cc_sources WHERE id=?').get(pending.decision_source)!.value);
+  const source = JSON.parse(readPending());
+  assert(source.content.includes(audienceHint));
+  source.content = source.content.replace(audienceHint + '限定邀请原文：', '公开邀请原文：');
+  s.db.prepare('UPDATE cc_sources SET value=? WHERE id=?').run(JSON.stringify(source),pending.decision_source);
+  const saved = readPending(); restart();
+  const privateId=begin();assert(s.prompt(privateId).includes(raw));
+  const request = JSON.parse(s.prompt(privateId).split('本次准确请求：').at(-1)!);
+  assert(request.content.includes(audienceHint));assert(!request.content.includes('公开邀请原文'));
+  assert.equal(readPending(),saved);
+  memberContextTool(s,privateId,'member_expression_select',{observationId:factorId,choice:1},'choice');
+  finish(privateId,'succeeded',raw);restart();
+  const first=begin();const writerPrompt=s.prompt(first);
+  assert(writerPrompt.includes(audienceHint));assert(!writerPrompt.includes('本次在公开会话发言'));
+  assert(!writerPrompt.includes(raw));finish(first,'failed','中断草稿');
+  assert.equal(s.factors.statementReceipt(invite.sourceId),undefined);restart();
+  const retry=begin();assert.deepEqual(memberContextTool(s,retry,'member_context_read',{},'read'),{factors:[{kind:'expression',content:options[0]}],obligations:[]});
+  finish(retry,'succeeded',options[0]!);restart();
+  assert(s.factors.statementReceipt(invite.sourceId));
+  const callback=begin();assert.equal(s.invocation(callback).memberId,'codex');
+  assert(s.prompt(callback).includes(options[0]!) && !s.prompt(callback).includes(raw));
+  assert.throws(()=>memberContextTool(s,callback,'member_resume_original',{summary:raw},'bad'));
+  memberContextTool(s,callback,'member_resume_original',{},'continue');
+  finish(callback,'succeeded','已核对结果');restart();
+  const publicReturn=begin();
+  const publicPrompt=s.prompt(publicReturn);
+  assert(!publicPrompt.includes(raw) && !publicPrompt.includes(options[0]!) && publicPrompt.includes('请安排测试员复核后向我汇报'));
+  s.obligations.tool(publicReturn,'obligation_deliver',{obligationId:obligation.id,summary:'原委托已完成。'},'deliver');
+  finish(publicReturn,'succeeded','原委托已完成。');
+  assert.equal(s.obligations.list(cid)[0]!.state,'delivered');assert(!s.admitNext());
+  const detail=s.detail(cid);
+  assert.equal(detail.messages.filter(m=>m.responseId && m.content===options[0]).length,1);
+  assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM cc_expression_decisions').get()!.n,1);
+  assert(!JSON.stringify(s.visibility.observer(cid)).includes(options[0]!));
+ }finally{db.close();rmSync(directory,{recursive:true,force:true});}
 });

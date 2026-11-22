@@ -5,7 +5,13 @@ import type { FactorKind, FactorNoteInput, FactorRef, FactorView, IssueFactorInp
 import type { Obligation } from '../../shared/obligations.js';
 import { AppError, now } from '../store.js';
 import type { CollaborationStore } from './store.js';
-import { privateScope } from './visibility.js';
+import { privateScope, statementAudienceHint } from './visibility.js';
+
+const preparationPrompt = '请私下判断哪些获准主张适用于这次发言。可以保留全部私密信息。';
+const publicInvitationLabel = '公开邀请原文：';
+function preparationPrefix(audience: string) {
+  return preparationPrompt + (audience ? audience + '限定邀请原文：' : publicInvitationLabel);
+}
 
 export function migrateFactors(db: DatabaseSync) {
   db.exec(`CREATE TABLE IF NOT EXISTS cc_factors (
@@ -26,6 +32,34 @@ export function migrateFactors(db: DatabaseSync) {
     observation_id TEXT PRIMARY KEY REFERENCES cc_factors(id), expression_id TEXT NOT NULL UNIQUE REFERENCES cc_factors(id),
     choice INTEGER NOT NULL, invocation_id TEXT NOT NULL REFERENCES cc_invocations(id)
   );
+  CREATE TABLE IF NOT EXISTS cc_expression_decisions(
+    source_id TEXT NOT NULL REFERENCES cc_sources(id), instance TEXT NOT NULL, generation INTEGER NOT NULL,
+    observation_id TEXT NOT NULL REFERENCES cc_factors(id), expression_id TEXT NOT NULL UNIQUE REFERENCES cc_factors(id),
+    choice INTEGER NOT NULL, PRIMARY KEY(source_id,instance,generation,observation_id)
+  );
+  CREATE TABLE IF NOT EXISTS cc_statement_invitations(
+    source_id TEXT PRIMARY KEY REFERENCES cc_sources(id), slot TEXT NOT NULL, room TEXT NOT NULL, instance TEXT NOT NULL,
+    generation INTEGER NOT NULL, expressions TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS cc_statement_receipts(
+    slot TEXT PRIMARY KEY, source_id TEXT NOT NULL UNIQUE REFERENCES cc_statement_invitations(source_id),
+    message_id TEXT NOT NULL UNIQUE REFERENCES cc_messages(id)
+  );
+  CREATE TABLE IF NOT EXISTS cc_statement_waits(
+    slot TEXT PRIMARY KEY, obligation_id TEXT NOT NULL REFERENCES cc_obligations(id), wait_id TEXT NOT NULL UNIQUE
+  );
+  CREATE TABLE IF NOT EXISTS cc_statement_returns(
+    callback TEXT PRIMARY KEY REFERENCES cc_sources(id), inviter TEXT NOT NULL REFERENCES cc_invocations(id),
+    requested INTEGER NOT NULL DEFAULT 0, continuation TEXT UNIQUE REFERENCES cc_sources(id)
+  );
+  CREATE TABLE IF NOT EXISTS cc_statement_preparations(
+    invitation TEXT PRIMARY KEY REFERENCES cc_statement_invitations(source_id),
+    decision_source TEXT NOT NULL UNIQUE REFERENCES cc_sources(id), ready INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS cc_disclosure_audiences(
+    factor_id TEXT PRIMARY KEY REFERENCES cc_factors(id), scope TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS cc_scoped_claims(expression_id TEXT PRIMARY KEY REFERENCES cc_factors(id),slot TEXT NOT NULL);
   CREATE INDEX IF NOT EXISTS cc_factor_descendants ON cc_factor_parents(parent,child);`);
 }
 
@@ -45,6 +79,9 @@ const personalKinds = new Set<FactorKind>(['observation','expression','note']);
 
 export class FactorService {
   constructor(private readonly store: CollaborationStore) {}
+  statementReturn(sourceId:string) {
+    return this.db.prepare('SELECT inviter,requested,continuation FROM cc_statement_returns WHERE callback=?').get(sourceId);
+  }
   private get db() { return this.store.db; }
   private get port() { return this.store.artifacts.port; }
   private enabled(cid: string) {
@@ -104,6 +141,11 @@ export class FactorService {
         const common = {roomId:cid, issuer:'user', memberId:member.memberId, audience:[member.id]};
         const factorId = this.insert({...common,kind:'observation',content,...(expressionOptions && {expressionOptions})});
         const expressionId = expression && this.insert({...common,kind:'expression',content:expression},undefined,[factorId]);
+        if(input.disclosureTo!==undefined){
+          const audience=this.store.visibility.audience(cid,input.disclosureTo)!;
+          if(!audience.memberIds.includes(member.memberId))invalid('披露受众须包含发言者。');
+          for(const id of [factorId,expressionId])if(id)this.db.prepare('INSERT INTO cc_disclosure_audiences VALUES(?,?)').run(id,JSON.stringify(audience));
+        }
         return {factorId,...(expressionId ? {expressionId} : {})};
       }).result;
     });
@@ -268,9 +310,142 @@ export class FactorService {
     });
   }
   list(cid: string, actor?: RoomMemberInstance) { return this.project(cid,actor?'member':'public',actor); }
-  operatorList(cid: string) { return this.project(cid,'operator',undefined,this.cutoff(cid),true); }
+  operatorList(cid: string) {
+    const lookup=this.db.prepare('SELECT scope FROM cc_disclosure_audiences WHERE factor_id=?');
+    return this.project(cid,'operator',undefined,this.cutoff(cid),true).map(f=>{
+      const row=lookup.get(f.id);
+      return row ? {...f,disclosureTo:(JSON.parse(String(row.scope)) as MessageVisibility).memberIds} : f;
+    });
+  }
   snapshot(cid: string, actor: RoomMemberInstance, scope: 'public'|'private', cutoff = this.cutoff(cid)) {
-    return this.project(cid,scope === 'private' ? 'member' : 'writing',actor,cutoff,true);
+    const rows=this.project(cid,scope === 'private' ? 'member' : 'writing',actor,cutoff,true);
+    return scope==='private' ? rows : rows.filter(f=>this.allowsDisclosure(f.id) && !this.db.prepare('SELECT 1 FROM cc_scoped_claims WHERE expression_id=?').get(f.id));
+  }
+  private allowsDisclosure(factorId:string,source?:SourceWork) {
+    const row=this.db.prepare('SELECT scope FROM cc_disclosure_audiences WHERE factor_id=?').get(factorId);
+    if(!row)return true;
+    if(!source || !privateScope(source.visibility))return false;
+    const scope=JSON.parse(String(row.scope)) as MessageVisibility;
+    return source.visibility!.memberIds.every(id=>this.store.visibility.allows(source.conversationId,scope,id) &&
+      this.store.visibility.allows(source.conversationId,source.visibility,id));
+  }
+  // Called inside the domain action transaction with wording built from validated fields.
+  recordScopedClaim(actor:RoomMemberInstance, slot:string, content:string, invocationId:string) {
+    this.member(actor.conversationId,actor);
+    const expression=this.insert({roomId:actor.conversationId,kind:'expression',issuer:actor.memberId,
+      memberId:actor.memberId,audience:[actor.id],content},undefined,[this.reference(actor.conversationId,'source',this.sourceOf(invocationId))]);
+    this.bindWriterInputs(expression,invocationId);
+    this.db.prepare('INSERT INTO cc_scoped_claims VALUES(?,?)').run(expression,slot);
+  }
+  bindStatement(source:SourceWork, scopedSlot?:string) {
+    const member=this.store.roomMembers.resolve(source.conversationId,source.requestedTargets[0]!);
+    const slot=scopedSlot ?? source.id;
+    let expressions:string[]=[];
+    let prepare=false;
+    if(scopedSlot) {
+      const claims=new Set(this.db.prepare('SELECT expression_id FROM cc_scoped_claims WHERE slot=?')
+        .all(slot).map(row=>String(row.expression_id)));
+      // A new invitation may use the public discussion alone when a previous grant expired.
+      // Once chosen, these materials are still checked in full at admission and publication.
+      if(claims.size)expressions=this.project(source.conversationId,'writing',member,this.cutoff(source.conversationId),true)
+        .filter(f=>claims.has(f.id) && this.allowsDisclosure(f.id,source)).map(f=>f.id);
+    } else {
+      const available=this.snapshot(source.conversationId,member,'private').filter(f=>this.allowsDisclosure(f.id,source));
+      const grants=available.filter(f=>f.kind==='expression' && f.issuer==='user');
+      prepare=available.some(f=>f.kind==='observation' && f.expressionOptions?.length) || new Set(grants.map(f=>f.content)).size>1;
+      if(!prepare && grants.length && grants.every(g=>g.content===grants[0]!.content))expressions=grants.map(g=>g.id);
+    }
+    this.db.prepare('INSERT INTO cc_statement_invitations VALUES(?,?,?,?,?,?)').run(source.id,slot,source.conversationId,member.id,member.generation,JSON.stringify(expressions));
+    if(prepare){
+      const audience = statementAudienceHint(source.visibility);
+      const work=this.store.admitSource({conversationId:source.conversationId,kind:'job_result',requestedTargets:[member.memberId],
+        visibility:this.store.visibility.audience(source.conversationId,[member.memberId]),depth:source.depth,
+        content:preparationPrefix(audience) + source.content});
+      this.db.prepare('INSERT INTO cc_statement_preparations VALUES(?,?,0)').run(source.id,work.id);
+    }
+  }
+  bindRetry(source:SourceWork,previous:string){
+    const actor=this.store.roomMembers.resolve(source.conversationId,source.requestedTargets[0]!);
+    const inserted=this.db.prepare(`INSERT INTO cc_statement_invitations
+      SELECT ?,slot,room,instance,generation,expressions FROM cc_statement_invitations
+      WHERE source_id=? AND room=? AND instance=? AND generation=?`)
+      .run(source.id,previous,source.conversationId,actor.id,actor.generation);
+    if(!inserted.changes)denied();
+  }
+  mayRetry(sourceId:string,actor:RoomMemberInstance){
+    const row=this.db.prepare(`SELECT i.slot FROM cc_statement_invitations i WHERE source_id=? AND
+      NOT EXISTS(SELECT 1 FROM cc_statement_receipts r WHERE r.slot=i.slot) AND
+      (SELECT COUNT(*) FROM cc_statement_invitations a WHERE a.slot=i.slot)=1`).get(sourceId);
+    if(!row)return false;
+    try{this.statementMaterials(sourceId,actor,this.cutoff(actor.conversationId));return true;}
+    catch(error){if(error instanceof AppError)return false;throw error;}
+  }
+  private decisions(sourceId:string,member:RoomMemberInstance) {
+    return this.db.prepare('SELECT expression_id FROM cc_expression_decisions WHERE source_id=? AND instance=? AND generation=?')
+      .all(sourceId,member.id,member.generation).map(r=>String(r.expression_id));
+  }
+  preparationState(sourceId:string){
+    return this.db.prepare('SELECT ready FROM cc_statement_preparations WHERE invitation=?').get(sourceId)?.ready;
+  }
+  isPreparation(sourceId:string) {
+    return !!this.db.prepare('SELECT 1 FROM cc_statement_preparations WHERE decision_source=?').get(sourceId);
+  }
+  preparationContent(source: SourceWork): string | undefined {
+    const originalPrefix = preparationPrefix('');
+    if (source.kind !== 'job_result' || !privateScope(source.visibility) || !source.content.startsWith(originalPrefix)) return;
+    // Old preparations already contain the original question. Recover only its audience
+    // from the invitation, without modifying the source or its persisted digest.
+    const row = this.db.prepare(`SELECT json_extract(s.value, '$.visibility') AS scope
+      FROM cc_statement_preparations p JOIN cc_sources s ON s.id=p.invitation
+      WHERE p.decision_source=? AND s.conversation_id=?`).get(source.id, source.conversationId);
+    if (typeof row?.scope !== 'string') return;
+    const audience = statementAudienceHint(JSON.parse(row.scope) as MessageVisibility);
+    if (audience) return preparationPrefix(audience) + source.content.slice(originalPrefix.length);
+  }
+  preparationActive(sourceId:string) {
+    const row=this.db.prepare(`SELECT s.value FROM cc_statement_preparations p JOIN cc_sources s ON s.id=p.invitation WHERE decision_source=? AND ready=0`).get(sourceId);
+    return !row || !(JSON.parse(String(row.value)) as SourceWork).withdrawnAt;
+  }
+  finishPreparation(sourceId:string,member:RoomMemberInstance,succeeded:boolean) {
+    const row=this.db.prepare('SELECT invitation FROM cc_statement_preparations WHERE decision_source=? AND ready!=1').get(sourceId);
+    if(!row)return;
+    const expressions=succeeded ? this.decisions(sourceId,member) : [];
+    this.db.prepare('UPDATE cc_statement_invitations SET expressions=? WHERE source_id=? AND instance=? AND generation=?')
+      .run(JSON.stringify(expressions),row.invitation,member.id,member.generation);
+    this.db.prepare('UPDATE cc_statement_preparations SET ready=? WHERE decision_source=?').run(succeeded?1:-1,sourceId);
+  }
+  statementMaterials(sourceId:string, actor:RoomMemberInstance, cutoff:number) {
+    const row=this.db.prepare('SELECT * FROM cc_statement_invitations WHERE source_id=? AND room=? AND instance=? AND generation=?')
+      .get(sourceId,actor.conversationId,actor.id,actor.generation);
+    if(!row) denied();
+    const ids=JSON.parse(String(row.expressions)) as string[];
+    const source=this.store.artifacts.get<SourceWork>('cc_sources',sourceId);
+    if(source.visibility && !source.visibility.memberIds.every(id=>this.store.visibility.allows(actor.conversationId,source.visibility,id)))denied();
+    const selected=this.project(actor.conversationId,'writing',actor,cutoff,true).filter(f=>ids.includes(f.id) && this.allowsDisclosure(f.id,source));
+    if(selected.length!==ids.length) throw new AppError(409,'成员资料的授权已变化。','member_context_changed');
+    return selected;
+  }
+  statementReceipt(slot:string) {
+    return this.db.prepare('SELECT message_id FROM cc_statement_receipts WHERE slot=?').get(slot);
+  }
+  publishStatement(sourceId:string, messageId:string) {
+    const invitation=this.db.prepare('SELECT slot FROM cc_statement_invitations WHERE source_id=?').get(sourceId);
+    if(!invitation)denied();
+    this.db.prepare('INSERT INTO cc_statement_receipts VALUES(?,?,?)').run(invitation.slot,sourceId,messageId);
+  }
+  privateRecord(sourceId:string,actor:RoomMemberInstance,cutoff:number):FactorView[] {
+    const record=this.snapshot(actor.conversationId,actor,'private',cutoff);
+    const prep=this.db.prepare('SELECT invitation FROM cc_statement_preparations WHERE decision_source=?').get(sourceId);
+    if(!prep)return record;
+    const invitation=this.store.artifacts.get<SourceWork>('cc_sources',String(prep.invitation));
+    const direct=record.filter(f=>f.kind==='expression' && f.issuer==='user' && this.allowsDisclosure(f.id,invitation));
+    return record.map(f=>{
+      if(f.kind!=='observation')return f;
+      const {expressionOptions,...rest}=f;
+      if(!this.allowsDisclosure(f.id,invitation))return rest;
+      const claim=direct.find(e=>e.parentIds.includes(f.id));
+      return claim ? {...f,expressionOptions:[claim.content]} : f;
+    });
   }
   private writer(invocationId: string) {
     const run=this.store.invocation(invocationId), contract=this.store.contract(invocationId);
@@ -283,7 +458,7 @@ export class FactorService {
     this.store.visibility.validateInvocation(invocationId);
     const frozen = contract.memberContext;
     if (!frozen || frozen.mode !== 'private' || frozen.instanceId !== run.roomMember.id || frozen.generation !== run.roomMember.generation) denied();
-    const factors=this.snapshot(cid,run.roomMember,'private',frozen.cutoff);
+    const factors=this.privateRecord(contract.primarySourceId!,run.roomMember,frozen.cutoff);
     if (frozen.factors.length!==factors.length || frozen.factors.some((f,n)=>f.id!==factors[n]?.id || f.version!==factors[n]?.version)) denied();
     return {run,contract,factors,cid,member:run.roomMember};
   }
@@ -292,12 +467,18 @@ export class FactorService {
       const {factors,cid,member,contract}=this.writer(invocationId);
       const observation=factors.find(f=>f.id===input.observationId && f.kind==='observation');
       if (!observation?.expressionOptions) denied();
+      const prep=this.db.prepare('SELECT invitation FROM cc_statement_preparations WHERE decision_source=?').get(contract.primarySourceId!);
+      if(prep && !this.allowsDisclosure(observation.id,this.store.artifacts.get<SourceWork>('cc_sources',String(prep.invitation))))denied();
       const choice=input.choice;
       if (!Number.isInteger(choice) || choice<1 || choice>observation.expressionOptions.length) invalid('请选择已授权的表述。');
       const content=observation.expressionOptions[choice-1]!;
       const key='factor-select:'+invocationId+':'+checked(input.requestId,160);
       return this.port.command(key,{observationId:observation.id,choice},() => {
-        const old=this.db.prepare('SELECT expression_id,choice FROM cc_factor_choices WHERE observation_id=?').get(observation.id);
+        const scoped=this.store.visibility.primary(invocationId).expressionPolicy==='invitation-v1';
+        const old=scoped
+          ? this.db.prepare('SELECT expression_id,choice FROM cc_expression_decisions WHERE source_id=? AND instance=? AND generation=? AND observation_id=?')
+              .get(contract.primarySourceId!,member.id,member.generation,observation.id)
+          : this.db.prepare('SELECT expression_id,choice FROM cc_factor_choices WHERE observation_id=?').get(observation.id);
         if (old) {
           if (!this.snapshot(cid,member,'private').some(f=>f.id===old.expression_id)) denied();
           if (old.choice!==choice) throw new AppError(409,'本次判断已经登记。','choice_recorded');
@@ -305,8 +486,10 @@ export class FactorService {
         }
         const expressionId=this.insert({roomId:cid,kind:'expression',issuer:member.memberId,memberId:member.memberId,
           audience:[member.id],content},undefined,[this.reference(cid,'source',contract.primarySourceId), ...factors.map(f=>f.id)]);
+        this.db.prepare('INSERT INTO cc_disclosure_audiences SELECT ?,scope FROM cc_disclosure_audiences WHERE factor_id=?').run(expressionId,observation.id);
         this.bindWriterInputs(expressionId, invocationId);
-        this.db.prepare('INSERT INTO cc_factor_choices VALUES(?,?,?,?)').run(observation.id,expressionId,choice,invocationId);
+        if(scoped) this.db.prepare('INSERT INTO cc_expression_decisions VALUES(?,?,?,?,?,?)').run(contract.primarySourceId!,member.id,member.generation,observation.id,expressionId,choice);
+        else this.db.prepare('INSERT INTO cc_factor_choices VALUES(?,?,?,?)').run(observation.id,expressionId,choice,invocationId);
         return {expressionId};
       }).result;
     });

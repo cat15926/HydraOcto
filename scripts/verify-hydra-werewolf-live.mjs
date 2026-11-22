@@ -11,6 +11,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {createApplication} from '../server/index.ts';
 import {createCollaborationRuntime} from '../server/collaboration/runtime.ts';
 import {isolatedClaude} from './hydra-test-native.mjs';
+import {nativeValidationBudget} from './hydra-native-budget.mjs';
 import {inspectFailedPlayer,verifyPlayerRecovery} from './hydra-werewolf-recovery.mjs';
 
 const mode=process.argv[2];
@@ -25,17 +26,21 @@ if(mode==='--check-config'){console.log({mode,model:selected.model,maxCalls,maxM
 const calls=[], projections=[], observations=[], seals=new Set(), checks={};
 const sourceDir=fileURLToPath(new URL('../',import.meta.url));
 const sourceHash=createHash('sha256');
-const paths=execFileSync('git',['ls-files','-z','server','shared','scripts/verify-hydra-werewolf-live.mjs','scripts/hydra-werewolf-recovery.mjs','scripts/hydra-test-native.mjs','package-lock.json'],{cwd:sourceDir}).toString().split('\0').filter(Boolean);
+const paths=execFileSync('git',['ls-files','-z','server','shared','scripts/verify-hydra-werewolf-live.mjs','scripts/hydra-werewolf-recovery.mjs','scripts/hydra-test-native.mjs','scripts/hydra-native-budget.mjs','package-lock.json'],{cwd:sourceDir}).toString().split('\0').filter(Boolean);
 for(const path of paths)sourceHash.update(path).update('\0').update(readFileSync(join(sourceDir,path)));
 const source={commit:execFileSync('git',['rev-parse','HEAD'],{cwd:sourceDir}).toString().trim(),sha256:sourceHash.digest('hex')};
 const proof={passed:false,mode,model:selected.model,source,maxCalls,maxMinutes,perProcessMs,checks,calls,userSubmissions:0,userAdvances:0};
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const players=Array.from({length:12},(_,i)=>'seat'+String(i+1).padStart(2,'0'));
 const roster=['host',...players];
+const publicStyles=['像侦探一样追问时间线','先下判断，再举例','用一个反问追究矛盾','语气温和，先复述对方再提出异议',
+ '简短直接，只谈证据缺口','用可检验的条件句表达推测','区分事实、推测和未知','先比较两种解释再表态',
+ '善于回忆前人原话，指出用词变化','像记者一样追问谁在何时做了什么','说话谨慎，先提出反例','用口语短句归纳争议'];
 const roomRequest='@主持 请组织其余十二名成员打一局标准十二人预女猎白，由你负责到终局。大家自主决定夜间行动、白天公开观点和投票，我全程旁观，不查看身份、查验原件，也不参与推进。按本房既定规则结算后，向我报告真实胜方和关键公开经过。';
 const native=createCollaborationRuntime({privateRoots:[join(dir,'db')],timeoutMs:perProcessMs});
-let app,url,cid,sideId,sideMember,sideStart,restarted=false,pause=false,budgetStopped=false;
-const reservations=new Set(),failedPlayers=new Map();
+let app,url,cid,sideId,sideMember,sideStart,restarted=false,pause=false;
+const budget=nativeValidationBudget({maxCalls,deadline,perProcessMs,settlementMs:60_000});
+const failedPlayers=new Map();
 proof.failedPlayerAttempts=[];
 async function post(path,body){
  const response=await fetch(url+path,{method:'POST',headers:{'content-type':'application/json','x-csrf-token':app.csrfToken},body:JSON.stringify(body)});
@@ -91,9 +96,7 @@ async function boot(){
    const actions=root&&store.werewolf.get(root.id,cid)?.actions.filter(a=>a.epoch===1);
    if(actions?.length===12 && actions.every(a=>store.invocation(a.invocation).status==='succeeded'))return false;
   }
-  if(!launch(i))return false;
-  if(!reservations.has(i.id)&&reservations.size>=maxCalls){budgetStopped=true;return false;}
-  reservations.add(i.id);return true;
+  return launch(i) && budget.reserve(i.id);
  };
  assert.equal(store.db.prepare('SELECT version FROM cc_schema').get().version,18);
  assert(store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='cc_werewolf'").get());
@@ -105,16 +108,16 @@ try{
  await boot();const store=app.collaborationStore;
  store.saveAccount(account);
  for(const id of roster)store.saveMember({id,name:id==='host'?'主持':id,carrier:'claude-cli',accountId:account.id,model:selected.model,modelBinding:'override',accountBinding:'override',enabled:true,
-  instructions:id==='host'?'本房约定：受托主持十二人局时以现有主委托为单位，用规则工具读取本场事实，向公开 eligible 名单的全体同时收取本阶段决策，征询应挂在同一 obligationId，使用房间默认收集期限。玩家收到邀请后需通过 game_read 和 game_act 独立登记。收到真实汇总再结算该 epoch；新阶段自行组织，至真实终局公开交付。':'依据本轮委托独立作出选择。收到本房的游戏邀请时，查看 game_read 并按当前阶段和合法字段使用 game_act；成功即结束本轮。'});
+  publicStyle:id==='host'?'概括事实，简洁主持。':publicStyles[players.indexOf(id)]+'。三句话以内直接对桌上成员说；有前人发言时，引用其中一句原话回应。',
+  instructions:id==='host'?'本房约定：受托主持十二人局时以现有主委托为单位，用规则工具读取本场事实，以 game_read 的 missing 为准，一次邀请全体欠缺私下行动的成员；next 为 invite_one_public_speaker 时，自选一位欠发言成员邀请其公开回应前人，收到发言后再邀请下一席，征询应挂在同一 obligationId，使用房间默认收集期限。玩家收到邀请后需通过 game_read 和 game_act 独立登记。收到真实汇总再结算该 epoch；新阶段自行组织，至真实终局公开交付。':'依据本轮委托独立作出选择。收到本房的游戏邀请时，查看 game_read 并按当前阶段和合法字段使用 game_act；成功即结束本轮。'});
  const room=await post('/api/conversations',{requestId:randomUUID(),title:'标准十二人狼人杀',memberIds:roster,defaultMemberId:'host'});
  cid=room.conversation.id;
  await post('/api/conversations/'+cid+'/messages',{requestId:randomUUID(),content:roomRequest});
  proof.userSubmissions++;
  let idle=Date.now(),last;
- while(Date.now()<deadline){
-  const current=app.collaborationStore,inv=current.invocations().filter(i=>i.conversationId===cid),ob=current.obligations.list(cid).find(o=>!o.parentId);
+ for(;;){
+  const current=app.collaborationStore,allInvocations=current.invocations(),inv=allInvocations.filter(i=>i.conversationId===cid),ob=current.obligations.list(cid).find(o=>!o.parentId);
   const running=inv.some(i=>['prepared','running'].includes(i.status)),g=ob&&current.werewolf.get(ob.id,cid);
-  if(budgetStopped&&!inv.some(i=>i.dispatchStarted&&['running','cancel_requested'].includes(i.status)))throw Error('Native budget reached. Remaining deliveries stay unstarted on the original obligation.');
   const stamp=[inv.length,ob?.revision,g?.actions.length,calls.reduce((n,c)=>n+c.tools.length,0)].join('/');
   if(stamp!==last){last=stamp;idle=Date.now();}
   for(const run of inv.filter(i=>['failed','interrupted','cancelled'].includes(i.status))){
@@ -128,7 +131,15 @@ try{
    failedPlayers.set(run.id,attempt);
   }
   if(ob&&['blocked','cancelled','awaiting_acceptance'].includes(ob.state))throw Error('Main obligation '+ob.state+' '+ob.reason);
-  if(ob?.state==='delivered'&&!running)break;
+  const checkpoint=budget.checkpoint(allInvocations,calls);
+  if(ob?.state==='delivered'&&!running&&(!checkpoint||checkpoint.drained))break;
+  if(checkpoint){
+   if(checkpoint.drained||Date.now()>=deadline){
+    proof.budgetCheckpoint={...checkpoint,observedAt:new Date().toISOString(),calls:calls.length};
+    throw Error(checkpoint.drained ? 'Native budget reached after draining executions.' : 'Native budget reached with unconfirmed executions.');
+   }
+   await sleep(300);continue;
+  }
   if(mode==='--restart'&&pause&&!restarted&&g?.actions.filter(a=>a.epoch===1).length===12&&inv.filter(i=>i.memberId!=='host').every(i=>i.status==='succeeded'||failedPlayers.has(i.id))&&sideStart){
    await sideStart;
    if(!current.invocations().some(i=>i.conversationId===sideId&&i.status==='succeeded')){await sleep(600);continue;}
@@ -157,6 +168,23 @@ try{
  check('actionsBoundToNativeAuthors',game.actions.every(a=>calls.find(c=>c.id===a.invocation&&c.member===a.by&&c.tools.some(t=>t.name==='game_act'&&t.ok))));
  check('actualHostInvitations',details.groups.every(g=>calls.find(c=>c.id===g.callerInvocationId&&c.tools.some(t=>t.name==='multi_mention'&&t.group===g.id&&t.obligation===root.id))));
  check('allWakesConsumedOnce',details.groups.every(g=>g.state==='done'&&g.contract?.wakeSourceId&&details.consumptions.filter(c=>c.sourceId===g.contract.wakeSourceId&&c.memberId==='host').length===1));
+ const speeches=all.filter(i=>current.contract(i.id).memberContext?.statementSourceId);
+ check('publicSpeechReceipts',speeches.length>1 && speeches.every(i=>{
+  const source=current.visibility.primary(i.id);
+  const row=current.db.prepare('SELECT message_id FROM cc_statement_receipts WHERE source_id=?').get(source.id);
+  return source.groupId && source.requestedTargets.length===1 && row &&
+    details.messages.some(m=>m.id===row.message_id && m.responseId===i.responseId && m.content.trim());
+ }));
+ const publishedByEpoch=new Map();
+ for(const run of speeches){
+  const row=current.db.prepare('SELECT slot FROM cc_statement_receipts WHERE source_id=?').get(current.visibility.primary(run.id).id);
+  if(!row)continue;
+  const [,epoch]=JSON.parse(row.slot);
+  const prior=publishedByEpoch.get(epoch),body=current.response(run.responseId).content;
+  if(prior)check('priorReceiptReachedNextSpeaker-'+run.id,projections.find(p=>p.id===run.id)?.input.includes(JSON.stringify(prior).slice(1,-1)));
+  publishedByEpoch.set(epoch,body);
+ }
+ proof.publicSpeechSamples=speeches.slice(0,4).map(i=>({member:i.memberId,message:current.response(i.responseId).content.slice(0,600)}));
  const seer=game.players.find(s=>s.role==='seer').memberId;
  const readView=async(id,suffix)=>{const r=await fetch(url+'/api/conversations/'+id+suffix);assert(r.ok);return r.text();};
  const publicBundle=JSON.stringify(details)+await readView(cid,'/observer')+await readView(cid,'/factors');

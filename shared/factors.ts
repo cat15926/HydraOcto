@@ -9,6 +9,8 @@ export interface FactorView {
   roomId: string;
   /** Position within this authorized projection. */
   sequence: number;
+  /** Only included on the issuer’s material-management view. */
+  disclosureTo?:string[];
   createdAt: string;
   kind: FactorKind;
   issuer: string;
@@ -36,6 +38,7 @@ export interface IssueFactorInput {
   memberId: string;
   content: string;
   publicExpression?: string;
+  disclosureTo?: string[];
   expressionOptions?: string[];
 }
 export interface FactorNoteInput {

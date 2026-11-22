@@ -60,7 +60,7 @@ function accountInput(body: unknown): CollaborationAccount {
 function memberInput(body: unknown): Member {
   const b = object(body);
   if (!carriers.includes(b.carrier as Carrier) || typeof b.enabled !== 'boolean') throw new AppError(400, '成员运行时或启用状态无效。');
-  return { id: id(b.id), name: field(b.name, '成员名称', 80), instructions: field(b.instructions, '成员说明', 10_000, true), carrier: b.carrier as Carrier, accountId: id(b.accountId), enabled: b.enabled,
+  return { id: id(b.id), name: field(b.name, '成员名称', 80), instructions: field(b.instructions, '成员说明', 10_000, true), ...(b.publicStyle!==undefined && {publicStyle:field(b.publicStyle,'公开发言风格',500,true)}), carrier: b.carrier as Carrier, accountId: id(b.accountId), enabled: b.enabled,
     ...(b.aliases !== undefined ? { aliases: Array.isArray(b.aliases) ? b.aliases.map(a => field(a, '别名', 40)) : (() => { throw new AppError(400, '别名需要数组。'); })() } : {}),
     ...(b.accountBinding !== undefined ? { accountBinding: b.accountBinding as Member['accountBinding'] } : {}), ...(b.modelBinding !== undefined ? { modelBinding: b.modelBinding as Member['modelBinding'] } : {}), ...(b.effort ? { effort: field(b.effort, '推理强度', 30) } : {}),
     ...(b.model !== undefined && b.model !== '' ? { model: field(b.model, '模型', 200) } : {}) };
@@ -207,7 +207,7 @@ export function collaborationHttp(deps: HttpDependencies) {
         const factorWrite = /^\/api\/conversations\/([^/]+)\/factors\/(issue|revoke)$/.exec(path);
         if (factorWrite) {
           const cid = factorWrite[1]!, issue = factorWrite[2] === 'issue';
-          const keys = issue ? ['requestId','memberId','content','publicExpression','expressionOptions'] : ['requestId','factorId'];
+          const keys = issue ? ['requestId','memberId','content','publicExpression','expressionOptions','disclosureTo'] : ['requestId','factorId'];
           if (Object.keys(body).some(k => !keys.includes(k))) throw new AppError(400, '资料操作包含未知字段。');
           const requestId = id(body.requestId);
           const choices = body.expressionOptions;
@@ -215,6 +215,7 @@ export function collaborationHttp(deps: HttpDependencies) {
               choices.some(x => typeof x !== 'string') || body.publicExpression !== undefined)) throw new AppError(400, '请选择一种表达方式，备选观点需有 2 至 8 项。');
           const result = issue
             ? store.factors.issue(cid, { requestId, memberId: id(body.memberId), content: field(body.content, '专属资料', 4000),
+                ...(body.disclosureTo!==undefined && {disclosureTo:body.disclosureTo as string[]}),
                 ...(choices !== undefined && { expressionOptions: choices.map(x => field(x, '备选观点', 1000)) }),
                 ...(body.publicExpression !== undefined && { publicExpression: field(body.publicExpression, '可公开表达', 1000) }) })
             : store.factors.revoke(cid, { requestId, factorId: id(body.factorId) });

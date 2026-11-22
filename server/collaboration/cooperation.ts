@@ -177,8 +177,16 @@ export class CooperationService {
           }
         }
         const authorization = i && this.store.contract(i.id).roomRuleTurn?.kind === 'host' ? this.store.roomRules.collection(root,cid,i.memberId) : undefined;
+        const turn=i && this.store.contract(i.id).roomRuleTurn;
+        if(turn?.kind==='host' && turn.openingPolicy==='receipt-v1' && !authorization)
+          conflict('请先在原主委托调用 game_open，再按 game_read 的 missing 发起征询。');
         const [minimum, maximum] = authorization ? [1,authorization.members.length] as const : [2,8] as const;
         if (!Array.isArray(input.targets) || input.targets.length < minimum || input.targets.length > maximum || new Set(input.targets).size !== input.targets.length || input.targets.includes(i?.memberId)) throw new AppError(400, '征询需要 '+minimum+'–'+maximum+' 名不同的其他成员。');
+        if(turn?.kind==='host' && turn.openingPolicy==='receipt-v1' && authorization?.turn?.kind==='player' &&
+           authorization.turn.epoch===1 && !this.groups(cid).some(g=>g.contract?.obligationId===root) &&
+           input.targets.length!==authorization.members.length)
+          conflict('第一次征询须包含 game_read 返回的全部首夜行动成员。');
+        if (authorization?.statementSlots && input.targets.length!==1) throw new AppError(409,'请邀请一位成员发言，收到原话后再邀请下一位。');
         if (authorization && input.targets.some(t=>!authorization.members.includes(t))) throw new AppError(409,'目标成员不在本次收集的授权范围。');
         const targets = input.targets.map(t => stringField(t, '目标成员')); for (const t of targets) this.data.target(cid, t);
         if (this.groups(cid).filter(g => g.state === 'collecting').length >= 20) conflict('本会话活动征询组达到上限。');
@@ -201,7 +209,7 @@ export class CooperationService {
           g.contract = contract; g.results = []; g.missing = [...targets];
         }
         const instructions = g.contract || g.ownerCandidate ? '请直接答复本次征询，平台将收集准确回报。' : '请直接回答当前问题。汇总不会唤回发起者；不得嵌套创建 multi_mention。';
-        const source = this.store.admitSource({ conversationId: cid, kind: 'multi_mention', content: `多人征询 ${g.id}\n${question}\n${context}\n${instructions}`, requestedTargets: targets, ...(authorization && {roomRuleTurn:authorization.turn}), depth: i ? this.source(this.store.response(i.responseId).inputSourceIds[0]!).depth + 1 : 0, groupId: g.id, ...(i ? { parentInvocationId: i.id, authorMemberId: i.memberId } : {}) });
+        const source = this.store.admitSource({ conversationId: cid, kind: 'multi_mention', content: `多人征询 ${g.id}\n${question}\n${context}\n${instructions}`, requestedTargets: targets, ...(authorization?.turn && {roomRuleTurn:authorization.turn}), ...(authorization?.statementSlots && {publicStatement:true,statementSlot:authorization.statementSlots.get(targets[0]!)}), depth: i ? this.source(this.store.response(i.responseId).inputSourceIds[0]!).depth + 1 : 0, groupId: g.id, ...(i ? { parentInvocationId: i.id, authorMemberId: i.memberId } : {}) });
         if (source.depth > 8) conflict('征询达到协作深度上限。');
         g.sourceId = source.id; this.data.save('cc_mention_groups', g, 'group.created'); return { group: g };
       });
