@@ -94,6 +94,17 @@ test('Claude API project reviewers must confirm the single file-reading tool bef
   }
 });
 
+test('a started CLI exiting 143 before acknowledgement cannot establish acceptance or a termination cause', async t => {
+  const dir = await mkdtemp(join(tmpdir(),'unacknowledged-cli-exit-'));
+  t.after(() => rm(dir,{recursive:true,force:true}));
+  const command = await script(dir,'unacknowledged.cjs', "process.stdin.resume(); process.stdin.on('end',()=>{process.exitCode=143;});");
+  const events:RuntimeEvent[] = [];
+  await assert.rejects(invokeClaude(request('claude-cli',dir,events,[]),command));
+  assert.ok(events.some(e => e.kind === 'prepared' && e.detail.processStarted));
+  assert.ok(events.some(e => e.kind === 'process_exit' && e.detail.confirmed && e.detail.code === 143));
+  assert.ok(!events.some(e => e.kind === 'accepted' || e.kind === 'not_accepted' || e.detail.observation === 'runtime_stop_requested'));
+});
+
 test('restricted stop evidence retains the recorded category only and rejects unrecognised reasons', () => {
   const stop:RuntimeEvent = {kind:'diagnostic',detail:{observation:'runtime_stop_requested',reason:'tool_scope',tools:['sensitive-tool'],stderr:'private diagnostic'}};
   assert.deepEqual(playerEvidence(stop), {kind:'diagnostic', detail:{observation:'runtime_stop_requested',reason:'tool_scope'}});
