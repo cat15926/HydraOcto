@@ -26,6 +26,36 @@ function GroupResults({group, name}: {group:MentionGroup; name:(id:string)=>stri
   </details>;
 }
 
+/** Project the original child dispatch. A later wake or another member's run cannot prove receipt of this delegation. */
+function verificationDispatch(child:Obligation, detail:ConversationDetail, name:string): {label:string; status:string; terminal?:boolean} {
+  const unknown = {label:'验证投递待核实', status:'未找到可核对的投递记录'};
+  const source = detail.sources.find(s => s.id === child.originSourceId && s.conversationId === child.conversationId &&
+    s.kind === 'a2a' && s.parentInvocationId === child.originInvocationId && s.requestedTargets.includes(child.owner.memberId));
+  if (!source) return unknown;
+  const delivery = detail.deliveries.find(d => d.sourceId === source.id && d.memberId === child.owner.memberId &&
+    (!d.roomMember || (d.roomMember.id === child.owner.instanceId && d.roomMember.generation === child.owner.generation)));
+  if (!delivery) return unknown;
+  if (delivery.status === 'pending') return {label:'已安排 ' + name + ' 验证 · 待派发', status:'已进入队列，尚未派发'};
+  if (delivery.status === 'held') return {label:name + ' 的验证暂缓派发', status:'投递暂缓'};
+  if (delivery.status === 'withdrawn') return {label:'验证投递已撤回', status:'投递已撤回'};
+  const consumed = detail.consumptions.find(c => c.deliveryId === delivery.id && c.sourceId === source.id &&
+    c.memberId === delivery.memberId && c.responseId === delivery.responseId);
+  const run = consumed && detail.invocations.find(i => i.responseId === consumed.responseId && i.memberId === delivery.memberId &&
+    i.conversationId === child.conversationId && (!i.roomMember || (i.roomMember.id === child.owner.instanceId && i.roomMember.generation === child.owner.generation)));
+  if (!run) return {label:'验证派发待核实', status:'已登记消费，缺少对应执行的凭据'};
+  const exit = detail.evidence.find(e => e.invocationId === run.id && e.kind === 'process_exit' && e.detail.confirmed === true);
+  const acceptance = run.acceptance === 'accepted' ? '已确认接单' : run.acceptance === 'not_accepted' ? '已确认未接单' : '未确认接单';
+  const exitLabel = exit && typeof exit.detail.code === 'number' ? ' · 退出码 ' + exit.detail.code : '';
+  if (exit && run.acceptance !== 'accepted') return {terminal:true, label:name + ' 已退出，' + acceptance, status:acceptance + ' · 进程已退出' + exitLabel};
+  if (run.status === 'failed' || run.status === 'cancelled' || run.status === 'interrupted')
+    return {terminal:true, label:name + ' 的验证执行' + {failed:'失败',cancelled:'已取消',interrupted:'已中断'}[run.status],
+      status:acceptance + (exit ? ' · 进程已退出' + exitLabel : '')};
+  if (run.status === 'succeeded') return {label:name + ' 的验证执行已结束', status:acceptance};
+  if (run.status === 'cancel_requested') return {label:'正在取消 ' + name + ' 的验证', status:acceptance};
+  if (run.acceptance === 'not_accepted') return {label:name + ' 尚未接单', status:acceptance};
+  return {label:'等待 ' + name + ' 验证', status:'已派发 · ' + acceptance};
+}
+
 export function ObligationReceipt({item,rows,detail,members,command,refresh,onMessage}:Props) {
   const [action,setAction] = useState<Form>(), [note,setNote] = useState(''), [target,setTarget] = useState('');
   const [externalChoice,setExternalChoice]=useState('');
@@ -38,6 +68,8 @@ export function ObligationReceipt({item,rows,detail,members,command,refresh,onMe
   const name=(id:string)=>members.find(m=>m.id===id)?.name??id;
   const children=rows.filter(o=>o.parentId===item.id);
   const current=[...children].reverse().find(c=>!['delivered','cancelled'].includes(c.state));
+  const dispatches = new Map(children.filter(child => child.acceptBy === 'report' && !child.report)
+    .map(child => [child.id, verificationDispatch(child, detail, name(child.owner.memberId))]));
   const groups = (detail.groups ?? []).filter(group => group.contract?.obligationId === item.id);
   const active = groups.find(group => group.id === item.activeGroupId && group.state === 'collecting');
   const rounds = (detail.opinionRounds ?? []).filter(round => round.obligationId === item.id);
@@ -49,6 +81,10 @@ export function ObligationReceipt({item,rows,detail,members,command,refresh,onMe
     if (item.externalOperation?.stage==='approval' && item.state==='waiting') return '等你授权 · '+item.externalOperation.target.title;
     if (item.externalOperation?.stage==='unknown' && item.state!=='cancelled') return '外部结果待核查';
     if (item.state === 'waiting' && timer) return '等待约定时间';
+    if (current && current.currentSourceId === current.originSourceId && ['delegated','blocked'].includes(item.state)) {
+      const dispatch = dispatches.get(current.id);
+      if (dispatch && (item.state === 'delegated' || current.state === 'blocked' && dispatch.terminal)) return dispatch.label;
+    }
     if (item.state === 'delegated' && current) return '等待 ' + name(current.owner.memberId) + ' 回报';
     return labels[item.state];
   }
@@ -97,6 +133,7 @@ export function ObligationReceipt({item,rows,detail,members,command,refresh,onMe
       {rounds.map(round => <OpinionRoundReceipt key={round.id} round={round} name={name} onMessage={onMessage} />)}
       {children.map(child=><div className="cc-obligation-child" key={child.id}><strong>{name(child.owner.memberId)} · {child.report?{passed:'验证通过',failed:'验证未通过',blocked:'验证受阻'}[child.report.outcome]:labels[child.state]}</strong>
         <p>{child.report?.summary??child.acceptance}</p>{child.version&&<small title={child.version}>验证版本：{child.version}</small>}
+        {dispatches.has(child.id) && <small>首次投递与接单 · {dispatches.get(child.id)?.status}</small>}
         {child.report && <small>{child.report.authority==='project_test'?'项目测试回执':'成员回报'}{child.report.evidenceIds.length?' · '+child.report.evidenceIds.length+' 条证据':''}</small>}
         {child.report?.invocationId && <a href={'#message-'+(detail.messages.find(m=>m.responseId===detail.invocations.find(i=>i.id===child.report?.invocationId)?.responseId)?.id??'')}
           hidden={!detail.messages.some(m=>m.responseId&&m.responseId===detail.invocations.find(i=>i.id===child.report?.invocationId)?.responseId)}>查看验证回复</a>}</div>)}
