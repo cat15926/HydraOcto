@@ -1,3 +1,6 @@
+import {randomUUID} from 'node:crypto';
+import type {ExecutionLifecycle} from '../../shared/execution-lifecycle.js';
+import {drainDetachedProcess} from './host-process-close.js';
 import { spawn } from 'node:child_process';
 import { lstat, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -22,24 +25,33 @@ class GitFailure extends AppError {
   constructor(message:string,readonly sending:boolean) { super(409,message); }
 }
 
-async function runHelper<T>(action:string, grant:WorkspaceGrant, temp:string, input:unknown, signal:AbortSignal):Promise<T> {
+async function runHelper<T>(action:string, grant:WorkspaceGrant, temp:string, input:unknown, signal:AbortSignal,lifecycle?:ExecutionLifecycle):Promise<T> {
   signal.throwIfAborted();
   const env=action === 'inventory' ? {PATH:'/usr/bin:/bin'} : await officialProjectNetworkEnv({PATH:'/usr/bin:/bin'});
   signal.throwIfAborted();
+  const ticket=lifecycle?.begin({id:'git-host:'+randomUUID(),kind:'host',business:'not_tracked'});
   const child = spawn('/usr/bin/python3',['-I',helper,action,grant.path,String(grant.device),String(grant.inode),temp],{
     cwd:'/',env,detached:true,stdio:['pipe','pipe','ignore']
   });
   return new Promise((resolve,reject) => {
+    let spawnError:Error|undefined;
+    child.once('spawn',()=>ticket?.started('git-host-start:'+randomUUID()));
     const kill = () => { if (child.pid) { try { process.kill(-child.pid,'SIGKILL'); } catch { /* already exited */ } } };
     const timer = setTimeout(kill,60000);
     signal.addEventListener('abort',kill,{once:true});
     const chunks:Buffer[] = []; let size = 0;
     child.stdout.on('data',(chunk:Buffer) => { size+=chunk.length; if (size>4*1024*1024) kill(); else chunks.push(chunk); });
     child.stdin.on('error',()=>{}); child.stdin.end(JSON.stringify(input));
-    child.once('error',reject);
-    child.once('close',code=>{
+    child.once('error',e=>{spawnError=e;if(!lifecycle)reject(e);});
+    child.once('close',async code=>{
       clearTimeout(timer); signal.removeEventListener('abort',kill);
       try {
+        if(ticket){
+          if(spawnError&&!child.pid)ticket.confirm({proof:'not_started',evidenceId:'git-not-started:'+randomUUID()});
+          else if(await drainDetachedProcess(child.pid))ticket.confirm({proof:'host_tree_exit',evidenceId:'git-host-exit:'+randomUUID()});
+          else{ticket.markUnknown('exit_unconfirmed');throw new Error('Git process group exit remains unknown.');}
+        }
+        if(spawnError)throw spawnError;
         signal.throwIfAborted();
         if (code!==0) throw new AppError(409,'Git 操作已中断，请核对远端提交。');
         const result=JSON.parse(Buffer.concat(chunks).toString());
@@ -54,12 +66,12 @@ export class GitFileChanges {
   private pending:Promise<void> = Promise.resolve();
   private constructor(private store:CollaborationStore, private id:string, private grant:WorkspaceGrant,
     private baseline:Record<string,string>,private signal:AbortSignal) {}
-  static async start(store:CollaborationStore,id:string,contract:ExecutionContractSnapshot,signal:AbortSignal) {
+  static async start(store:CollaborationStore,id:string,contract:ExecutionContractSnapshot,signal:AbortSignal,lifecycle?:ExecutionLifecycle) {
     const grant = contract.workspaceGrant;
     if (!contract.gitDelivery || !grant) return;
     if (!(await lstat(join(grant.path,'.git')).catch(()=>null))?.isDirectory()) return;
     try {
-      const baseline=await runHelper<Record<string,string>>('inventory',grant,'/',{},signal);
+      const baseline=await runHelper<Record<string,string>>('inventory',grant,'/',{},signal,lifecycle);
       return new GitFileChanges(store,id,grant,baseline,signal);
     } catch {
       signal.throwIfAborted();
@@ -86,7 +98,7 @@ export class GitFileChanges {
 }
 
 export async function deliverGit(store:CollaborationStore,id:string,args:Record<string,unknown>,callId:string,
-  signal:AbortSignal,redact:(s:string)=>string,cancel:()=>void) {
+  signal:AbortSignal,redact:(s:string)=>string,cancel:()=>void,lifecycle?:ExecutionLifecycle) {
   const grant=store.requireProjectCapability(id,'gitDelivery');
   const run=store.invocation(id);
   if (!Array.isArray(args.paths) || args.paths.length<1 || args.paths.length>8 || !args.paths.every(discoverableProjectPath) ||
@@ -135,7 +147,7 @@ export async function deliverGit(store:CollaborationStore,id:string,args:Record<
       e.detail.grantRevision===grant.revision && ['sending','completed','unknown','failed'].includes(String(e.detail.state)));
     if (previous?.detail.plan && previous.detail.state!=='failed') {
       const plan=previous.detail.plan as GitDeliveryPreview;
-      const result=await runHelper<{tip:string}>('check',grant,temp,{plan},active);
+      const result=await runHelper<{tip:string}>('check',grant,temp,{plan},active,lifecycle);
       verify();
       if (result.tip===plan.commit) {
         if (plan.pull) {
@@ -149,7 +161,7 @@ export async function deliverGit(store:CollaborationStore,id:string,args:Record<
     }
     const lastDelivery=history.findLast(e=>e.detail.origin==='project_git' && e.detail.state==='completed' && e.detail.plan && !(e.detail.plan as GitDeliveryPreview).pull &&
       e.detail.grantRevision===grant.revision)?.detail.plan;
-    const plan=await runHelper<GitDeliveryPreview>('prepare',grant,temp,{files,lastDelivery,pull,message:args.message.trim(),date:new Date().toISOString()},active);
+    const plan=await runHelper<GitDeliveryPreview>('prepare',grant,temp,{files,lastDelivery,pull,message:args.message.trim(),date:new Date().toISOString()},active,lifecycle);
     if (redact(JSON.stringify(plan))!==JSON.stringify(plan)) throw new AppError(403,'差异含有受保护信息，无法推送。');
     verify();
     const requestId='git:'+callId;
@@ -176,15 +188,19 @@ export async function deliverGit(store:CollaborationStore,id:string,args:Record<
       throw new AppError(409,(e as Error).message);
     }
     verify();
+    const business=lifecycle?.begin({id:'git-remote:'+randomUUID(),kind:'tool',business:'tracked'});
     record({state:'sending',...proof});
+    business?.started('git-push-dispatch:'+randomUUID());
     try {
-      const result=await runHelper<{tip:string}>('push',grant,temp,{files,plan},active);
+      const result=await runHelper<{tip:string}>('push',grant,temp,{files,plan},active,lifecycle);
       if(result.tip!==plan.commit) throw new Error('tip changed');
       record({state:'completed',...proof,commit:plan.commit,remote:plan.remote,branch:plan.branch});
+      business?.confirm({proof:'tool_callback_settled',evidenceId:'git-push-confirmed:'+randomUUID(),business:'committed'});
       return {state:plan.pull?'branch_confirmed':'confirmed',commit:plan.commit,remote:plan.remote,branch:plan.branch,
         ...(plan.pull && {pull:'等待平台核对 PR 和 CI，请查看会话中的确认卡。'})};
     } catch (error) {
       const state=error instanceof GitFailure && !error.sending ? 'failed' : 'unknown';
+      business?.confirm({proof:'tool_callback_settled',evidenceId:'git-push-unconfirmed:'+randomUUID(),business:state==='failed'?'not_committed':'unknown'});
       record({state,...proof,reason:error instanceof AppError ? error.message : '远端提交待核对。'});
       throw new AppError(409,(error instanceof AppError ? error.message+' ' : '')+'未确认远端提交。重新查询会核对同一提交。');
     }

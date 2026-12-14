@@ -76,13 +76,26 @@ export interface MemberContextSnapshot {
   generation: number;
   cutoff: number;
   factors: Pick<import('./factors.js').FactorView, 'id' | 'version' | 'kind' | 'content' | 'parentIds' | 'sourceRef' | 'issuer' | 'expressionOptions'>[];
-  obligations: {id:string; revision:number; goal:string; state:string; wait?:string}[];
+  obligations: {id:string; revision:number; goal:string; state:string; wait?:string; reportBinding?:{obligationId:string;version:string}}[];
 }
 export type RoomRuleTurn = ({ kind:'host'; openingPolicy?:'receipt-v1'; speechPolicy?:'invitation-v1'; publicationPolicy?:'room-root-v1' } | { kind:'player'; gameId:string; epoch:number }) & {
   /** New room sources may pass this policy to the private actions they actually authorize. */
   requestPolicy?: 'claude-header-v1';
 };
 export interface SourceWork {
+  progressPolicy?: 'adaptive-v1';
+  /** Explicit per-source responsibility guarantee; absent preserves the historical contract. */
+  responsibilityGuard?: 'required-v1';
+  followupPolicy?: 'atomic-followup-v1';
+  reportOutcomeReviewPolicy?: 'explicit-v1';
+  /** Frozen guidance/diagnostic contract; absent retains the historical behavior. */
+  toolGuidancePolicy?: 'capability-v1';
+  reportContinuationPolicy?: 'same-child-v1';
+  verificationPolicy?: 'verification-v1';
+  actionCustodyPolicy?: 'exact-action-v1';
+  executionClosePolicy?: 'drain-v1';
+  responsibilityReferencePolicy?: 'bound-v1';
+  waitPresentationPolicy?: 'explicit-v1' | 'explicit-v2';
   expressionPolicy?: 'invitation-v1';
   publicStatement?: true;
   memberContextPolicy?: 'member-context-v1';
@@ -104,7 +117,7 @@ export interface SourceWork {
   allowCiRepair?: true;
   allowReviewRevision?: true;
   projectReview?: ProjectReviewScope;
-  projectWork?: true; projectGrantRevision?: number; projectConsultation?: true;
+  projectWork?: true; projectAccessMode?: NativeProjectMode; projectGrantRevision?: number; projectConsultation?: true;
   projectFollowupOf?: ProjectFollowupOrigin;
   id: string; conversationId: string; kind: 'user' | 'a2a' | 'a2a_failure' | 'mention' | 'task' | 'task_handoff' | 'artifact_review' | 'job_result' | 'multi_mention' | 'cross_message' | 'action';
   content: string; requestedTargets: string[]; bindingState: 'bound' | 'unresolved';
@@ -138,17 +151,22 @@ export interface MemorySnapshot { entryId: string; versionId: string; revision: 
 export interface SearchHit { kind: 'threads' | 'docs' | 'memory' | 'sessions'; conversationId: string; id: string; title: string; excerpt: string; originMessageId?: string }
 export interface SearchResult { mode: 'lexical'; hits: SearchHit[]; truncated: boolean; scanned: number; degraded: false; scope: string }
 export interface McpReaderGrant { id:string; label:string; origin:string; tool:string; revision:string }
-export interface WorkspaceGrant { mcpReader?: McpReaderGrant; path: string; device: number; inode: number; authorizedAt: string; revision: number; mode: 'read-only' | 'project-work';
+export type NativeProjectMode = 'project-work' | 'project-read-only';
+export function isNativeProjectGrant(grant?: WorkspaceGrant): grant is WorkspaceGrant & {mode:NativeProjectMode} {
+  return grant?.mode === 'project-work' || grant?.mode === 'project-read-only';
+}
+export interface WorkspaceGrant { mcpReader?: McpReaderGrant; path: string; device: number; inode: number; authorizedAt: string; revision: number; mode: 'read-only' | NativeProjectMode;
   reviewMode?: 'project'; nativeFileApprovals?: true;
   conversationId?: string; memberIds?: string[]; memberBindings?: Record<string, string>;
 }
 export interface ProjectFollowupOrigin { invocationId: string; sourceId: string; responseId: string; memberId: string }
 export interface ProjectIntent {
+  responsibilityGuard?: 'required-v1';
   origin?: ProjectFollowupOrigin;
   state?: 'pending' | 'cancelled';
   id: string; conversationId: string; content: string; memberIds: string[]; revision: number; createdAt: string;
 }
-export interface ProjectCapability { memberId: string; available: boolean; reason?: string }
+export interface ProjectCapability { memberId: string; available: boolean; reason?: string; projectReadOnly?: true }
 export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp';
 export interface ImageInputReference { attachmentId: string; mediaType: ImageMediaType; digest: string }
 export interface RuntimeImageInput extends ImageInputReference { base64: string }
@@ -181,6 +199,7 @@ export interface DispatchBatch {
   id: string; sourceId: string; targets: string[]; mode: ExecutionMode; createdAt: string; historyCutoff?: number;
 }
 export interface CollaborationInvocation {
+  executionClose?: { policy:'drain-v1'; identity:import('./execution-lifecycle.js').ExecutionCloseIdentity; phase:'open'|'protected'|'persisted'|'released'; observedCancelRevision:number; lastSequence:number; receiptId?:string; releaseId?:string };
   roomMember?: RoomMemberInstance;
   id: string; conversationId: string; batchId: string; responseId: string; memberId: string;
   member: Member; status: InvocationStatus; acceptance: 'unknown' | 'accepted' | 'not_accepted';
@@ -218,10 +237,12 @@ export interface ProjectFileExport {
   reason?: string;
 }
 export interface ConversationDetail {
+  workspaceChangeBlock?: import('./project-preview.js').WorkspaceChangeBlock;
   ownerMaterials?: import('./factors.js').OwnerRoomMaterial[];
   opinionRounds?: import('./opinions.js').OpinionRound[];
   versionPackages?: import('./version-packages.js').VersionPackageView[];
   obligations?: import('./obligations.js').OperatorObligation[];
+  responsibilityActions?: import('./responsibility-actions.js').ResponsibilityActionView[];
   projectExports?: ProjectFileExport[];
   projectIntents?: ProjectIntent[];
   conversation: Conversation; messages: ConversationMessage[]; sources: SourceWork[]; deliveries: Delivery[];
@@ -418,6 +439,20 @@ export interface HistorySourceResponsibility {
   }[];
 }
 export interface ExecutionContractSnapshot {
+  progressPolicy?: 'adaptive-v1';
+  verificationSnapshot?: import('./verification.js').VerificationInputSnapshot;
+  /** Explicit per-source responsibility guarantee; absent preserves the historical contract. */
+  responsibilityGuard?: 'required-v1';
+  followupPolicy?: 'atomic-followup-v1';
+  reportOutcomeReviewPolicy?: 'explicit-v1';
+  /** Frozen guidance/diagnostic contract; absent retains the historical behavior. */
+  toolGuidancePolicy?: 'capability-v1';
+  reportContinuationPolicy?: 'same-child-v1';
+  verificationPolicy?: 'verification-v1';
+  actionCustodyPolicy?: 'exact-action-v1';
+  executionClosePolicy?: 'drain-v1';
+  responsibilityReferencePolicy?: 'bound-v1';
+  waitPresentationPolicy?: 'explicit-v1' | 'explicit-v2';
   mayRequestPublicStatement?: true;
   memberContext?: MemberContextSnapshot;
   roomMember?: RoomMemberInstance;
@@ -447,7 +482,7 @@ export interface ExecutionContractSnapshot {
   reviewSnapshot?: ArtifactReview;
   primarySourceId?: string;
   workspaceGrant?: WorkspaceGrant;
-  projectWork?: true; projectContinuity?: true; mayProposeProject?: true;
+  projectWork?: true; projectAccessMode?: NativeProjectMode; projectContinuity?: true; mayProposeProject?: true;
   webResearch?: true; gitDelivery?: true; projectPreview?: true; projectBrowser?: true;
   projectReview?: ProjectReviewScope; mayRequestProjectReview?: true; mayExportProjectFile?: true; mayRunProjectNpmTest?: true; projectNpmChecks?: true;
   visibility?: MessageVisibility; visibilityEpoch?: number; crossDisclosure?: 'excerpt-only-v1'; materialDigest?: string; memorySnapshot?: MemorySnapshot[];
@@ -468,10 +503,12 @@ export interface RecoveryRequest {
   requestId: string; expectedInvocationRevision: number; expectedCancelRevision: number; expectedInputRevision: number;
 }
 export interface RuntimeInspectionRequest {
+  executionClosePolicy?: 'drain-v1'; executionCloseIdentity?:import('./execution-lifecycle.js').ExecutionCloseIdentity;
   invocationId: string; conversationId: string; member: Member; account: CollaborationAccount;
   nativeSessionId?: string; nativeTurnId?: string; workspaceScope?: string;
 }
 export interface RuntimeInspection {
+  executionClose?:{policy:'drain-v1'; identity?:import('./execution-lifecycle.js').ExecutionCloseIdentity; state:'local_only'|'persisted'|'released'|'unknown'};
   invocationId: string; carrier: Carrier; nativeSessionId?: string; nativeTurnId?: string;
   state: 'running' | 'settled' | 'unknown' | 'unsupported';
   acceptance: 'accepted' | 'not_accepted' | 'unknown'; teardown: 'confirmed' | 'unknown';
@@ -496,6 +533,7 @@ export interface RuntimeCapability {
   nativeProject?: Record<'api' | 'cli', { available: boolean; reason: string }>;
 }
 export interface CollaborationBootstrap {
+  responsibilityGuard?: boolean;
   mcpReaders?: McpReaderGrant[];
   version: string; workspace: string; csrfToken: string; members: Member[];
   accounts: (CollaborationAccount & { configured: boolean; loginCommand?: string; loginIssue?: string })[];
@@ -506,12 +544,29 @@ export interface CreateConversation {
   collaborationMode?: RoomCollaborationMode;
   title: string; memberIds: string[]; defaultMemberId: string; requestId: string;
 }
-export interface SendMessage { publicStatementFor?: string; content: string; requestId: string; deliveryMode?: 'next_turn' | 'continue_current'; resolveWhenIdle?: boolean; attachmentIds?: string[]; replyTo?: string; privateTo?: string[]; excerptRefs?: MessageExcerpt[]; excerptTargets?: string[] }
+export interface SendMessage { responsibilityGuard?: boolean; publicStatementFor?: string; content: string; requestId: string; deliveryMode?: 'next_turn' | 'continue_current'; resolveWhenIdle?: boolean; attachmentIds?: string[]; replyTo?: string; privateTo?: string[]; excerptRefs?: MessageExcerpt[]; excerptTargets?: string[] }
 export interface RuntimeEvent {
   kind: 'prepared' | 'exposed' | 'accepted' | 'not_accepted' | 'session' | 'session_replaced' | 'usage' | 'text' | 'tool' | 'process_exit' | 'transport_settled' | 'diagnostic';
   detail: Record<string, unknown>;
 }
 export interface RuntimeRequest {
+  progressPolicy?: 'adaptive-v1';
+  /** Trusted per-invocation handle only; never part of serialized source or tool arguments. */
+  executionLifecycle?: import('./execution-lifecycle.js').ExecutionLifecycle;
+  /** Engine defers the exact lease until its full durable close receipt exists. */
+  deferProjectRelease?: (release:(receipt:import('./execution-lifecycle.js').ExecutionCloseReceipt)=>Promise<void>)=>void;
+  /** Explicit per-source responsibility guarantee; absent preserves the historical contract. */
+  responsibilityGuard?: 'required-v1';
+  followupPolicy?: 'atomic-followup-v1';
+  reportOutcomeReviewPolicy?: 'explicit-v1';
+  /** Frozen guidance/diagnostic contract; absent retains the historical behavior. */
+  toolGuidancePolicy?: 'capability-v1';
+  reportContinuationPolicy?: 'same-child-v1';
+  verificationPolicy?: 'verification-v1';
+  actionCustodyPolicy?: 'exact-action-v1';
+  executionClosePolicy?: 'drain-v1';
+  responsibilityReferencePolicy?: 'bound-v1';
+  waitPresentationPolicy?: 'explicit-v1' | 'explicit-v2';
   mayRequestPublicStatement?: true;
   memberContextMode?: RuntimeMemberContextMode;
   statementReturn?:true;
@@ -539,7 +594,7 @@ export interface RuntimeRequest {
   onInteractionResolved?: (providerRequestId: string) => void;
   onAppendReady?: (dispatcher: AppendDispatcher) => void;
   onInputRead?: (observation: AppendObservation) => void;
-  workspaceGrant?: WorkspaceGrant; visibility?: MessageVisibility; projectWork?: true; projectContinuity?: true; mayProposeProject?: true;
+  workspaceGrant?: WorkspaceGrant; visibility?: MessageVisibility; projectWork?: true; projectAccessMode?: NativeProjectMode; projectContinuity?: true; mayProposeProject?: true;
   webResearch?: true; gitDelivery?: true; projectPreview?: true; projectBrowser?: true;
   projectReview?: ProjectReviewScope; mayRequestProjectReview?: true; mayExportProjectFile?: true; mayRunProjectNpmTest?: true; projectNpmChecks?: true;
 }
@@ -555,6 +610,7 @@ export interface ProjectNpmTestHooks {
   onPhase(phase: 'waiting_for_project' | 'preparing' | 'testing'): void;
 }
 export interface ProjectReviewTestRequest {
+  executionLifecycle?:import('./execution-lifecycle.js').ExecutionLifecycle;
   projectNpmChecks?: true;
   npm?: ProjectNpmTestHooks;
   authorInvocationId?: string;
@@ -572,17 +628,19 @@ export interface ProjectReviewTestResult {
   treeExited: true;
 }
 export interface CollaborationRuntime {
+  /** Trusted adapter declaration; absent adapters retain historical close semantics. */
+  executionClosePolicy?: 'drain-v1';
   runProjectService?(request:import('./project-preview.js').ProjectServiceRequest):Promise<void>;
   projectLoginGuidance?(): {loginCommand?:string;loginIssue?:string};
   runProjectReviewTest?(request: ProjectReviewTestRequest): Promise<ProjectReviewTestResult>;
   inspectProjectDomain?(invocationId: string, evidence: AcceptanceEvidence[]): Promise<ProjectDomainObservation>;
   invoke(request: RuntimeRequest): Promise<RuntimeResult>;
   probe(): Promise<RuntimeCapability[]>;
-  projectWorkAvailability?(member: Member, account: CollaborationAccount, grant?: WorkspaceGrant): { available: boolean; reason: string };
+  projectWorkAvailability?(member: Member, account: CollaborationAccount, grant?: WorkspaceGrant): { available: boolean; reason: string; projectReadOnly?: true };
   discoverAccount?(account: CollaborationAccount): Promise<AccountObservation>;
   inspect?(request: RuntimeInspectionRequest): Promise<RuntimeInspection>;
   historyIdentity?(request: Pick<RuntimeRequest,'member'|'account'|'cwd'>): Promise<NativeSessionIdentity>;
-  sessionIdentity?(request: Pick<RuntimeRequest, 'member' | 'account' | 'cwd' | 'projectWork' | 'projectContinuity' | 'workspaceGrant'>): Promise<NativeSessionIdentity>;
+  sessionIdentity?(request: Pick<RuntimeRequest, 'member' | 'account' | 'cwd' | 'projectWork' | 'projectContinuity' | 'workspaceGrant'> & Partial<Pick<RuntimeRequest,'signal'|'executionLifecycle'>>): Promise<NativeSessionIdentity>;
 }
 
 export interface ImportedOrigin {

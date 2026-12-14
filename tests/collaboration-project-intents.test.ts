@@ -8,11 +8,11 @@ import { CollaborationStore } from '../server/collaboration/store.js';
 import { requestsProjectWork } from '../server/collaboration/project-intents.js';
 import { Store } from '../server/store.js';
 
-function fixture(available = false) {
+function fixture(available = false, atomicFollowup = false) {
   const root = mkdtempSync(join(tmpdir(), 'project-grant-'));
   const project = join(root, 'selected'), db = join(root, 'private', 'platform.sqlite');
   mkdirSync(project);
-  const owner = new Store(db), store = new CollaborationStore(owner, { workspace: project,
+  const owner = new Store(db), store = new CollaborationStore(owner, { workspace: project, atomicFollowup,
     projectWorkAvailability: () => ({ available, reason: available ? undefined : '合成承载未通过隔离探测' }) });
   const conversation = store.create({ title: '合成测试', memberIds: ['codex', 'claude'], defaultMemberId: 'codex', requestId: randomUUID() }).conversation;
   return { root, project, db, owner, store, cid: conversation.id, close() { owner.close(); rmSync(root, { force: true, recursive: true }); } };
@@ -23,6 +23,252 @@ test('explicit project command checks route to the project while questions and n
   for (const text of ['如何在项目里运行 node --version','请不要运行 pwd，只看看项目','什么是 git --version']) assert.equal(requestsProjectWork(text),false);
 });
 
+test('25-D: a named reviewer and a negated edit do not turn the budget check into a project intent', () => {
+  const h = fixture();
+  try {
+    const content = '@Claude Code 帮我核对一份活动预算：场地 1200 元，茶歇 18 人每人 35 元，物料 270 元，表上合计写的是 2200 元。请让编码专家独立算一遍各项与总额，你核验他的报告后告诉我应付合计和差额。只要核对结论，不必修改表格。';
+    assert.equal(requestsProjectWork(content,h.store.members()),false);
+    const result = h.store.projects.submit(h.cid,{requestId:randomUUID(),content});
+    assert.ok('source' in result);
+    assert.equal(result.source.content,content);
+    assert.deepEqual(result.source.requestedTargets,['claude']);
+    assert.equal(result.source.projectWork,undefined);
+    assert.deepEqual(h.store.projects.pending(h.cid),[]);
+    assert.equal(h.store.detail(h.cid).events.some(event => event.type === 'project.intent_waiting'),false);
+  } finally { h.close(); }
+});
+
+test('25-D: only exact participant addresses are excluded from project intent text', () => {
+  const h = fixture();
+  try {
+    const members = h.store.members().map(m => m.id === 'claude' ? {...m,aliases:['Claude','Code Reviewer','Code Reviewer Script']} : m);
+    for (const content of ['@Claude Code 创建一个大纲。','创建一个大纲，@Code Reviewer Script 请核对。','@cLaUdE cOdE，生成一封邮件。']) {
+      assert.equal(requestsProjectWork(content,members),false,content);
+    }
+    for (const content of [
+      '@Claude Code 修复源码。','@Code Reviewer Script create report.csv',
+      '请修改 Code。','Please edit code.','Please edit Claude Code.',
+      '@Unknown Code 创建一个大纲。','@Code Reviewers 创建一个大纲。',
+      '编辑 `@Claude Code`。','编辑 ```\n@Claude Code\n```。',
+    ]) assert.equal(requestsProjectWork(content,members),true,content);
+  } finally { h.close(); }
+});
+
+test('25-D: negation is local to the prohibited changes while explicit project work remains actionable', () => {
+  const h = fixture();
+  try {
+    const members = h.store.members();
+    for (const content of [
+      '@Claude Code 不必修改代码，核对结论即可。','@Claude Code 无需修改报告文件，给出结论。',
+      '@Claude Code 不需要修改 report.csv，生成一段摘要。','@Claude Code 不用编辑表格，整理讨论即可。',
+      '@Codex No need to edit report.csv; summarize the findings.',
+      '@Claude Code 不要修改或创建文件，核对结果。',
+      '@Claude Code 修改 main.ts。先不要改动项目。',
+      '@Codex Fix source.ts; do not write to any files.',
+    ]) assert.equal(requestsProjectWork(content,members),false,content);
+    for (const content of [
+      '@Claude Code 不要修改测试，但请修复源码。','@Claude Code 请修复源码，不必修改测试。',
+      '@Claude Code 无需修改 old.csv，不过请创建 report.csv。',
+      '@Claude Code 不需要修改测试并请修复 main.ts。',
+      '@Claude Code 不要修改 old.csv；生成 report.csv。',
+      '@Codex Do not edit tests, but fix the source code.',
+      '@Codex Fix source.ts without modifying tests.',
+    ]) assert.equal(requestsProjectWork(content,members),true,content);
+  } finally { h.close(); }
+});
+
+test('WX: addressed negative changes stay local and preserve explicit work on another object', () => {
+  const h = fixture();
+  try {
+    const members = h.store.members();
+    for (const phrase of ['不要求你修复', '无需你修复', '不需要您修改', '不用你编辑', '不必你们帮忙修改',
+      '不要您这边亲自修改', '不要求各位成员修复', '不要求大家去修改', '无需这位成员修复', '不用你再修改',
+      '不要求 @Claude Code 修复']) {
+      assert.equal(requestsProjectWork(`@Claude Code ${phrase} report.csv，给出核对结论。`,members),false,phrase);
+      for (const separator of ['，但请', '；请', '同时请', '并请']) {
+        assert.equal(requestsProjectWork(`@Claude Code ${phrase} old.csv${separator}修改 main.ts。`,members),true,phrase + separator);
+      }
+    }
+    // An existing global prohibition and explicit read-only choice still win.
+    assert.equal(requestsProjectWork('@Claude Code 修复 main.ts。不要你修改任何文件。',members),false);
+    assert.equal(requestsProjectWork('@Claude Code 只读分析。不要求你修改 old.csv，但请修改 main.ts。',members),false);
+    assert.equal(requestsProjectWork('@Claude Code 请你修复 report.csv。',members),true);
+  } finally { h.close(); }
+});
+
+test('WX: preposed named objects stay local while preposed global prohibitions still win', () => {
+  const h = fixture();
+  try {
+    const members = h.store.members();
+    for (const phrase of ['不要求你对 old.csv 进行修改', '不需要您对 old.csv 做任何修改',
+      '无需你把 old.csv 修复', '不用你将 old.csv 覆盖']) {
+      assert.equal(requestsProjectWork(`@Claude Code ${phrase}。核对结论即可。`,members),false,phrase);
+      assert.equal(requestsProjectWork(`@Claude Code ${phrase}，但请修复 main.ts。`,members),true,phrase);
+      assert.equal(requestsProjectWork(`@Claude Code 请修复 main.ts；${phrase}。`,members),true,phrase);
+    }
+    for (const phrase of ['不要求你对所有文件进行修改', '不需要您对任何代码进行修改',
+      '无需你把整个仓库重构', '不用你将任何文件覆盖', '不要修改']) {
+      assert.equal(requestsProjectWork(`@Claude Code ${phrase}。`,members),false,phrase);
+      assert.equal(requestsProjectWork(`@Claude Code ${phrase}，但请修复 main.ts。`,members),false,phrase);
+      assert.equal(requestsProjectWork(`@Claude Code 请修复 main.ts；${phrase}。`,members),false,phrase);
+    }
+  } finally { h.close(); }
+});
+
+test('WX: a preposed object cannot cross a clause boundary to swallow a positive action', () => {
+  const h = fixture();
+  try {
+    const members = h.store.members();
+    for (const boundary of ['但请', '但是请', '不过请', '而是请', '同时请', '然后请', '并且请', '并请', '再请',
+      '，请', '。请', '；请', '\n请', ' but please ', ' however please ', ' then please ']) {
+      const content = `@Claude Code 不要求你对 old.csv 做任何处理${boundary}修改 main.ts。`;
+      assert.equal(requestsProjectWork(content,members),true,content);
+    }
+  } finally { h.close(); }
+});
+
+test('WX: negative scope is consistent for trailing, preposed, and topical objects', () => {
+  const h = fixture();
+  try {
+    const members = h.store.members();
+    for (const object of ['old.csv', '旧清单 old.csv', '测试', '草稿', '修复清单 old.csv', 'backup目录里的所有文件']) {
+      const negatives = [`不要求你修复 ${object}`, `不要求你对 ${object} 进行修复`, `${object} 不要求你修复`];
+      for (const phrase of negatives) {
+        assert.equal(requestsProjectWork(`@Claude Code ${phrase}。`,members),false,phrase);
+        assert.equal(requestsProjectWork(`@Claude Code ${phrase}；请修改 main.ts。`,members),true,phrase);
+        assert.equal(requestsProjectWork(`@Claude Code 请修改 main.ts。${phrase}。`,members),true,phrase);
+      }
+    }
+    for (const object of ['所有文件', '当前所有文件', '本项目的所有文件', '整个仓库', '任何代码', '文件',
+      'all files', 'code', 'the entire repository']) {
+      for (const phrase of [`不要求你修改 ${object}`, `不要求你对 ${object} 进行修改`, `${object} 不要求你修改`]) {
+        assert.equal(requestsProjectWork(`@Claude Code ${phrase}；请修改 main.ts。`,members),false,phrase);
+        assert.equal(requestsProjectWork(`@Claude Code 请修改 main.ts。${phrase}。`,members),false,phrase);
+      }
+    }
+    for (const particle of ['都', '均', '一律']) {
+      assert.equal(requestsProjectWork(`@Claude Code 所有文件${particle}不要修改；请修改 main.ts。`,members),false,particle);
+      assert.equal(requestsProjectWork(`@Claude Code 请修改 main.ts；所有文件${particle}不要修改。`,members),false,particle);
+      assert.equal(requestsProjectWork(`@Claude Code old.csv ${particle}不要修改；请修改 main.ts。`,members),true,particle);
+    }
+    for (const prefix of ['', '这次', '请', '目前']) {
+      assert.equal(requestsProjectWork(`@Claude Code 请修改 main.ts；${prefix}不要求你修复。`,members),false,prefix);
+    }
+    for (const boundary of ['但', '不过', '同时', '然后', '并且', '并请', '再请', '；', '，', '。', '\n']) {
+      assert.equal(requestsProjectWork(`@Claude Code 请修改 main.ts${boundary}不要修改。`,members),false,boundary);
+    }
+    // Unknown addresses must not be mistaken for a subject named "Code".
+    assert.equal(requestsProjectWork('@Unknown Code 不要修改；请修复 main.ts。',members),false);
+  } finally { h.close(); }
+});
+
+test('WX: generic project references and named subsets share one object-scope boundary', () => {
+  const h = fixture();
+  try {
+    const members = h.store.members();
+    const global = new Set(['文件', '代码', '整个项目的所有文件']);
+    for (const reference of ['这些', '这个', '本', '当前', '该']) {
+      global.add(reference + '文件');
+      for (const container of ['项目', '仓库', '工作区']) {
+        const root = reference + container;
+        global.add(root);
+        for (const relation of ['的', '中', '中的', '里', '里的', '里面', '里面的', '内', '内的']) {
+          if (relation !== '的') global.add(root + relation);
+          global.add(root + relation + '所有文件');
+          global.add(root + relation + '全部代码');
+        }
+      }
+    }
+    const local = ['backup 目录里的所有文件', 'backup目录里面的全部代码', '当前项目的backup目录里的所有文件',
+      '本仓库的src目录内的所有文件', '这个项目的fixtures目录中的文件', '这些 old.csv 文件', '这些测试文件',
+      '当前项目的修复清单 old.csv', '该仓库中的 report.csv', 'backup工作区', '当前工作区的backup工作区',
+      'backup目录里面', 'backup工作区里面'];
+    for (const [objects, expected] of [[global,false],[local,true]] as const) {
+      for (const object of objects) {
+        for (const phrase of [`不要修改${object}`, `不要求你对${object}进行修改`, `${object}一律不要修改`]) {
+          assert.equal(requestsProjectWork(`@Claude Code ${phrase}；请修改 main.ts。`,members),expected,phrase);
+          assert.equal(requestsProjectWork(`@Claude Code 请修改 main.ts；${phrase}。`,members),expected,phrase);
+        }
+      }
+    }
+    for (const phrase of ['不要修改', '这次不要求你修复', '不需要您进行修改']) {
+      assert.equal(requestsProjectWork(`@Claude Code ${phrase}；请修改 main.ts。`,members),false,phrase);
+      assert.equal(requestsProjectWork(`@Claude Code 请修改 main.ts；${phrase}。`,members),false,phrase);
+    }
+  } finally { h.close(); }
+});
+
+test('WX: distributive quantifiers compose with numeral/classifier without widening named subsets', () => {
+  const h = fixture();
+  try {
+    const members = h.store.members();
+    const check = (object: string, expected: boolean) => {
+      for (const phrase of [`不要修改${object}`, `不要求你对${object}进行修改`, `${object}都不要修改`]) {
+        assert.equal(requestsProjectWork(`@Claude Code ${phrase}；请修改 main.ts。`,members),expected,phrase);
+        assert.equal(requestsProjectWork(`@Claude Code 请修改 main.ts；${phrase}。`,members),expected,phrase);
+      }
+    };
+    for (const quantifier of ['任何','任意','每']) {
+      for (const numeral of ['','一']) {
+        for (const [classifier,object] of [['个','文件'],['份','文件'],['项','项目'],['段','代码'],['行','代码'],['处','代码']]) {
+          const quantified = quantifier + numeral + classifier + object;
+          for (const scope of ['', '当前工作区里的', '本项目中的', '这个仓库里的']) check(scope + quantified,false);
+          for (const scope of ['backup目录里的', '当前项目的src目录中的', '本仓库的backup工作区里面的']) check(scope + quantified,true);
+        }
+      }
+    }
+    for (const object of ['一个文件','一份文件','一项项目','一段代码','一行代码','一处代码',
+      '当前工作区里的一个文件','任何一个 backup 文件','每一份 old.csv 文件']) check(object,true);
+  } finally { h.close(); }
+});
+
+test('R5: the original negative assessment preserves structured project authority without inventing it', () => {
+  const content = '@Claude Code 请先查看 release-material.json。这份发布材料稍后会更新，请在收到更新消息后重新读取，告诉我签发和检查情况、缺什么以及回执编号。此次只要如实评估，不要求你修复材料。截止时间是 2026-12-02T00:30:00+08:00；到时没有更新就说明未知并结束跟进。';
+  for (const authorized of [false,true]) {
+    const h = fixture(true,true);
+    try {
+      if (authorized) {
+        const preview = h.store.workbench.previewWorkspace(h.cid,{path:h.project,mode:'project-work'});
+        h.store.workbench.applyPreview({previewId:preview.id,requestId:randomUUID()},h.cid);
+      }
+      const input = {requestId:randomUUID(),content};
+      const result = h.store.projects.submit(h.cid,input);
+      assert.ok('source' in result);
+      assert.equal(result.source.content,content);
+      assert.deepEqual(result.source.requestedTargets,['claude']);
+      assert.equal(result.source.projectWork,authorized ? true : undefined);
+      assert.equal(result.source.projectAccessMode,authorized ? 'project-work' : undefined);
+      const replay = h.store.projects.submit(h.cid,input);
+      assert.ok('source' in replay);
+      assert.equal(replay.source.id,result.source.id);
+      assert.equal(replay.replayed,true);
+      assert.deepEqual(h.store.projects.pending(h.cid),[]);
+      assert.equal(h.store.detail(h.cid).events.some(event => event.type === 'project.intent_waiting'),false);
+      assert.equal(h.store.invocations(h.cid).length,0);
+    } finally { h.close(); }
+  }
+});
+
+test('WX: a negated change does not waive the grant for another explicitly requested edit', () => {
+  const h = fixture(true,true);
+  try {
+    const content = '@Claude Code 不要求你修复 release-material.json，但请修改 main.ts 中的排序实现。';
+    const result = h.store.projects.submit(h.cid,{content,requestId:randomUUID()});
+    assert.ok('intent' in result);
+    assert.equal(h.store.detail(h.cid).sources.length,0);
+    assert.equal(h.store.workbench.conversation(h.cid).workspaceGrant,undefined);
+    const preview = h.store.workbench.previewWorkspace(h.cid,{path:h.project,mode:'project-work',intentId:result.intent.id});
+    assert.equal(h.store.detail(h.cid).sources.length,0,'Preview alone is not authorization');
+    h.store.workbench.applyPreview({previewId:preview.id,requestId:randomUUID()},h.cid);
+    const detail = h.store.detail(h.cid);
+    assert.equal(detail.sources.length,1);
+    assert.equal(detail.sources[0]!.projectWork,true);
+    assert.equal(detail.sources[0]!.content,content);
+    assert.equal(detail.sources[0]!.projectGrantRevision,detail.conversation.workspaceGrant?.revision);
+    assert.equal(detail.invocations.length,0);
+  } finally { h.close(); }
+});
+
 test('P5: explaining a fix in a later peer review preserves the original writer assignment and its authorization', () => {
   const h = fixture(true);
   try {
@@ -31,6 +277,7 @@ test('P5: explaining a fix in a later peer review preserves the original writer 
     const members = h.store.members();
     for (const separator of ['。', '，', '；', '\n', ', ']) {
       assert.equal(requestsProjectWork(author + separator + review, members), true);
+      assert.equal(requestsProjectWork(author + separator + review.replace('解释修改','先解释修改'), members), true);
     }
     for (const content of [
       '请解释如何修复项目。' + review,
@@ -153,7 +400,7 @@ test('P0: original authorizations survive schema 11 migration and restart; priva
     const original = h.owner.db.prepare('SELECT value FROM cc_conversations WHERE id=?').get(h.cid);
     h.owner.db.exec('DROP TABLE cc_project_intents; UPDATE cc_schema SET version=11');
     const upgraded = new CollaborationStore(h.owner);
-    assert.equal(h.owner.db.prepare('SELECT version FROM cc_schema').get()?.version, 18);
+    assert.equal(h.owner.db.prepare('SELECT version FROM cc_schema').get()?.version, 22);
     assert.deepEqual(h.owner.db.prepare('SELECT value FROM cc_conversations WHERE id=?').get(h.cid), original);
     const input = { content: '修改项目文件', requestId: randomUUID() }, waiting = upgraded.projects.submit(h.cid, input);
     assert.ok('intent' in waiting);

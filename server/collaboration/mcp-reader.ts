@@ -1,6 +1,7 @@
 // Read-only MCP search services are provisioned by the platform operator with read-only credentials.
 import {createHash, randomUUID} from 'node:crypto';
 import type {McpReaderGrant} from '../../shared/collaboration.js';
+import {McpFailure} from './execution-failure.js';
 import {AppError} from '../store.js';
 
 const PROTOCOL = '2025-06-18';
@@ -38,7 +39,7 @@ export class McpReaders {
     if (!entry) throw new AppError(409,'该只读资料源已不可用，请重新选择。');
     return {...entry.grant};
   }
-  private redactSecrets(text:string) {
+  redactSecrets(text:string) {
     for (const {token} of this.entries.values()) {
       if (token) text = text.split(token).join('[redacted]');
     }
@@ -60,7 +61,7 @@ export class McpReaders {
       const response = await fetch(reader!.url,{method:'POST',signal:timed,redirect:'error',
         headers:{...headers(),...(method === 'initialize' ? {} : {'MCP-Protocol-Version':PROTOCOL})},
         body:JSON.stringify({jsonrpc:'2.0',id,method,params})});
-      if (!response.ok || (notify && response.status !== 202)) { await response.body?.cancel(); throw new Error('MCP 请求未获服务接受。'); }
+      if (!response.ok || (notify && response.status !== 202)) { await response.body?.cancel(); throw new McpFailure(response.status); }
       if (notify) { await response.body?.cancel(); return; }
       if (method === 'initialize') {
         const value = response.headers.get('mcp-session-id');
@@ -98,6 +99,8 @@ async function readReply(response:Response,id:string) {
   const reader = response.body.getReader(), decoder = new TextDecoder('utf-8',{fatal:true});
   let bytes = 0, text = '';
   const resultOf = (value:Record<string,unknown>) => {
+    if (value?.jsonrpc==='2.0' && value.id===id && value.error && typeof value.error==='object')
+      throw new McpFailure(undefined,(value.error as Record<string,unknown>).code);
     if (value?.jsonrpc !== '2.0' || value.id !== id || value.error || !value.result || typeof value.result !== 'object') throw new Error('MCP 回执未对应本次查询。');
     return value.result as Record<string,unknown>;
   };

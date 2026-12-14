@@ -1,4 +1,4 @@
-import { carrierNames, supportsAccount } from '../../shared/collaboration.js';
+import { carrierNames, supportsAccount, isNativeProjectGrant } from '../../shared/collaboration.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
@@ -31,7 +31,7 @@ function canonicalPath(path: string): string { try { return realpathSync(path); 
 export function protectProjectLogin(path:string, mode:WorkspaceGrant['mode']) {
   const home=canonicalPath(projectCodexHome()), root=canonicalPath(path);
   const includesVisibleHome=overlap(root,home) && !relative(root,home).split(sep).some(name=>name.startsWith('.'));
-  if (overlap(home,root) || includesVisibleHome || (mode==='project-work' && overlap(root,home))) {
+  if (overlap(home,root) || includesVisibleHome || (mode!=='read-only' && overlap(root,home))) {
     throw new AppError(403,'工作区包含项目专用登录的私有数据，请选择独立的项目文件夹。');
   }
 }
@@ -148,6 +148,8 @@ export class WorkbenchService {
     return parts.join('\n');
   }
   private idle(cid: string) {
+    const managed = this.store.options.workspaceChangeBlock?.(cid);
+    if (managed) throw new AppError(409, managed.message, 'project_service_unsettled');
     if (this.store.invocations(cid).some(i => !['succeeded', 'failed', 'cancelled', 'interrupted'].includes(i.status) || i.teardown !== 'confirmed') || this.store.cooperation.queue(cid).sources.length) conflict('工作区切换需要会话没有待投递来源或未释放执行。');
   }
   private workspace(path: string, revision: number, mode: WorkspaceGrant['mode'] = 'read-only'): WorkspaceGrant {
@@ -157,7 +159,7 @@ export class WorkbenchService {
     const privateRoots = [this.store.options.artifactDir ?? resolve('.local-data/collaboration-artifacts'), ...((this.store.db.prepare('PRAGMA database_list').all() as { file: string }[]).filter(r => r.file).map(r => dirname(r.file))), resolve(homedir(), '.codex'), resolve(homedir(), '.claude'), resolve(homedir(), '.ssh'), resolve(homedir(), '.aws')].map(canonicalPath);
     // An inherited project may contain .local-data; hidden paths remain unreadable. Its private child cannot be selected.
     if (actual === sep || actual === homedir() || actual.split(sep).some(p => p.startsWith('.')) || privateRoots.some(p => overlap(p, actual) || (overlap(actual, p) && !relative(actual, p).split(sep).some(x => x.startsWith('.'))))) throw new AppError(403, '此目录覆盖私有数据，不能作为授权工作区。');
-    if (mode === 'project-work') {
+    if (mode !== 'read-only') {
       const protectedRoots = [...privateRoots, ...projectPrivateRoots().map(canonicalPath)];
       if (overlap(actual, canonicalPath(homedir())) || protectedRoots.some(root => overlap(actual, root) || overlap(root, actual))) {
         throw new AppError(403, '此目录包含账户或平台私有数据，请选择独立的项目文件夹。');
@@ -186,15 +188,18 @@ export class WorkbenchService {
     const account = this.account(m.accountId);
     if (grant?.nativeFileApprovals && m.carrier === 'claude-cli' && account.auth === 'cli')
       return {memberId,available:false,reason:'此账户暂不能逐次确认项目操作，可选择使用 API 账户的 Claude Code 或 Codex。'};
-    return { memberId, ...(this.store.options.projectWorkAvailability?.(m, account, grant) ??
-      { available: false, reason: '此运行时与账户组合尚未验证项目执行隔离，目前仅可只读咨询。' }) };
+    const capability = this.store.options.projectWorkAvailability?.(m, account, grant) ??
+      { available: false, reason: '此运行时与账户组合尚未验证项目执行隔离，目前仅可资料咨询。' };
+    if (grant?.mode === 'project-read-only' && (!capability.available || capability.projectReadOnly !== true))
+      return {memberId, available:false, reason:!capability.available && capability.reason || '此成员尚未验证原生只读项目能力，请重新检查执行环境。'};
+    return {memberId, ...capability};
   }
   previewWorkspace(cid: string, input: Record<string, unknown>) {
     return this.port.tx(() => {
       const c = this.conversation(cid);
       this.checkFolderSelection(cid, input.expectedRevision === undefined ? c.revision ?? 1 : Number(input.expectedRevision));
       const mode = input.mode === undefined ? 'read-only' : input.mode;
-      if (mode !== 'read-only' && mode !== 'project-work') throw new AppError(400, '未知的项目授权范围。');
+      if (mode !== 'read-only' && mode !== 'project-work' && mode !== 'project-read-only') throw new AppError(400, '未知的项目授权范围。');
       if (input.mcpReaderId !== undefined && (mode !== 'project-work' || typeof input.mcpReaderId !== 'string' || !this.store.options.mcpReaders)) throw new AppError(400,'请在项目工作授权中选择已登记的资料源。');
       if (input.nativeFileApprovals !== undefined && (input.nativeFileApprovals !== true || mode !== 'project-work')) {
         throw new AppError(400, '原生文件审批仅用于项目工作。');
@@ -202,7 +207,7 @@ export class WorkbenchService {
       if (input.reviewMode !== undefined && (input.reviewMode !== 'project' || mode !== 'project-work')) {
         throw new AppError(400, '项目评审需要项目工作授权。');
       }
-      if (mode === 'project-work' && c.importedFor) conflict('请在公开会话发起项目工作，导入的私人会话保留只读。');
+      if (mode !== 'read-only' && c.importedFor) conflict('请在公开会话发起项目工作，导入的私人会话保留只读。');
       let path: string;
       if (input.fromPreviewId !== undefined) {
         const old = this.data.get<ConfigurationPreview>('cc_configuration_previews', text(input.fromPreviewId, '目录候选'));
@@ -215,7 +220,7 @@ export class WorkbenchService {
       } else path = text(input.path, '工作区', 2000);
       const grant = this.workspace(path, (c.workspaceGrant?.revision ?? 0) + 1, mode);
       let capabilities: ProjectCapability[] | undefined;
-      if (mode === 'project-work') {
+      if (isNativeProjectGrant(grant)) {
         grant.conversationId = cid;
         if (input.mcpReaderId !== undefined) grant.mcpReader = this.store.options.mcpReaders!.lookup(input.mcpReaderId);
         if (input.nativeFileApprovals === true) grant.nativeFileApprovals = true;
@@ -228,9 +233,14 @@ export class WorkbenchService {
         grant.memberIds = Object.keys(grant.memberBindings);
         if (!grant.memberIds.length) conflict('请先为会话配置 Codex 或 Claude Code 成员。');
         capabilities = c.memberIds.map(t => this.projectCapability(t, grant));
+        if (mode === 'project-read-only' || c.workspaceGrant?.mode === 'project-read-only') {
+          grant.memberIds = capabilities.filter(value => value.available && (mode !== 'project-read-only' || value.projectReadOnly === true)).map(value => value.memberId);
+          grant.memberBindings = Object.fromEntries(grant.memberIds.map(id => [id, grant.memberBindings![id]!]));
+          if (!grant.memberIds.length) conflict(mode === 'project-read-only' ? '没有成员通过原生只读能力核对；当前项目权限保持不变。' : '没有成员通过项目执行能力核对；当前项目权限保持不变。');
+        }
       }
       const intent = input.intentId === undefined ? undefined : this.store.projects.requirePending(cid, input.intentId);
-      if (intent && mode !== 'project-work') throw new AppError(400, '继续项目委托需要工作授权。');
+      if (intent && !isNativeProjectGrant(grant)) throw new AppError(400, '继续项目委托需要工作授权。');
       const affectedMemberIds = grant.memberIds ?? c.memberIds;
       return this.savePreview({ kind: 'workspace', value: grant, conversationId: cid, conversationRevision: c.revision ?? 1,
         affectedMemberIds, unaffectedMemberIds: c.memberIds.filter(t => !affectedMemberIds.includes(t)), projectCapabilities: capabilities,
@@ -240,7 +250,7 @@ export class WorkbenchService {
   revokeWorkspace(cid: string, expected: number, requestId: string) {
     return this.port.tx(() => this.port.command('workspace-revoke:' + requestId, { cid, expected }, () => {
       const c = this.conversation(cid), grant = c.workspaceGrant;
-      if (!grant || grant.mode !== 'project-work' || (c.revision ?? 1) !== expected) throw new AppError(409, '项目授权已变化，请刷新。');
+      if (!isNativeProjectGrant(grant) || (c.revision ?? 1) !== expected) throw new AppError(409, '项目授权已变化，请刷新。');
       c.workspaceGrant = { path: grant.path, device: grant.device, inode: grant.inode, authorizedAt: now(), revision: grant.revision + 1, mode: 'read-only' };
       c.revision = expected + 1; c.updatedAt = now(); this.put('cc_conversations', c);
       const stopped = this.store.invocations(cid).filter(i => i.teardown !== 'confirmed' || i.status === 'prepared').filter(i => {
@@ -288,6 +298,9 @@ export class WorkbenchService {
         const c = this.conversation(cid!); this.checkFolderSelection(c.id, p.conversationRevision!);
         const grant = p.value as WorkspaceGrant; verifyWorkspace(grant); this.workspace(grant.path, grant.revision, grant.mode);
         if (grant.mcpReader && this.store.options.mcpReaders?.lookup(grant.mcpReader.id).revision !== grant.mcpReader.revision) conflict('资料源配置已变化，请重新预览。');
+        if ((grant.mode === 'project-read-only' || c.workspaceGrant?.mode === 'project-read-only') && isNativeProjectGrant(grant) && (!grant.memberIds?.length || grant.memberIds.some(id => !c.memberIds.includes(id) ||
+            grant.memberBindings?.[id] !== this.projectMemberBinding(id) || !this.projectCapability(id, grant).available)))
+          conflict('成员或项目执行环境已变化，请重新核对；当前权限保持不变。');
         c.workspaceGrant = { ...grant, authorizedAt: now() }; c.revision = (c.revision ?? 1) + 1; c.updatedAt = now(); this.put('cc_conversations', c);
         this.store.cross.sweep(); this.port.event(c.id, 'workspace.authorized', { grant: c.workspaceGrant, source: 'user_authorization' });
         if (p.intentId) this.store.projects.continue(c.id, p.intentId, p.intentRevision!, true);

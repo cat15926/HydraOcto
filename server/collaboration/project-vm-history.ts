@@ -24,6 +24,7 @@ export async function beginProjectHistory(request: RuntimeRequest, carrier: 'cod
   const scope = createHash('sha256').update(JSON.stringify([
     projectHistoryProtocol, request.conversationId, request.member.id, request.account.id, carrier,
     grant.path, grant.device, grant.inode, grant.revision, plan.fingerprint,
+    ...(grant.mode==='project-read-only' ? [grant.mode,request.projectAccessMode,'project-fs-ro-v1'] : []),
   ])).digest('hex');
   const manage = async (action: string, previous = '-', session = '-', anchor = '-') =>
     JSON.parse(await command(['--history', action, scope, run, carrier, previous, session, anchor]));

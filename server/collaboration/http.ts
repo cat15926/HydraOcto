@@ -123,7 +123,7 @@ export function collaborationHttp(deps: HttpDependencies) {
       }
       if (request.method === 'GET' && path === '/api/collaboration/bootstrap') {
         const runtimes = await probe();
-        const body: CollaborationBootstrap = { version: '0.33.0-api-project', workspace: deps.workspace, mcpReaders:store.options.mcpReaders?.catalog(), csrfToken: deps.csrfToken, members: store.members(), defaults: store.workbench.defaults(), accountObservations: store.workbench.observations(), configurationRevision: store.configurationRevision(), accounts: store.accounts().filter(a => !a.deletedAt).map(a => publicAccount(a, runtimes)), conversations: store.list(), runtimes, eventCursor: store.cursor() };
+        const body: CollaborationBootstrap = { responsibilityGuard: store.options.atomicFollowup === true, version: '0.35.0-adaptive-progress', workspace: deps.workspace, mcpReaders:store.options.mcpReaders?.catalog(), csrfToken: deps.csrfToken, members: store.members(), defaults: store.workbench.defaults(), accountObservations: store.workbench.observations(), configurationRevision: store.configurationRevision(), accounts: store.accounts().filter(a => !a.deletedAt).map(a => publicAccount(a, runtimes)), conversations: store.list(), runtimes, eventCursor: store.cursor() };
         json(response, 200, body); return true;
       }
       if (request.method === 'GET' && path === '/api/collaboration/runtimes') { json(response, 200, { runtimes: await probe() }); return true; }
@@ -161,6 +161,7 @@ export function collaborationHttp(deps: HttpDependencies) {
           const detail = store.detail(cid);
           detail.ownerMaterials = store.factors.ownerMaterials(cid);
           detail.obligations = store.obligations.operatorList(cid);
+          detail.responsibilityActions = store.responsibilityActions.operatorList(cid);
           detail.opinionRounds = store.obligations.opinions.list(cid);
           detail.versionPackages = store.versionPackages.list(cid);
           detail.messages = detail.messages.filter(m => !m.deletedAt).map(m => store.visibility.projectedMessage(m));
@@ -487,7 +488,8 @@ export function collaborationHttp(deps: HttpDependencies) {
         if (send) {
           if (body.deliveryMode !== undefined && !['next_turn', 'continue_current'].includes(String(body.deliveryMode))) throw new AppError(400, '输入投递模式无效。');
           if (body.resolveWhenIdle !== undefined && typeof body.resolveWhenIdle !== 'boolean') throw new AppError(400, '空闲解析必须为布尔值。');
-          const result = store.projects.submit(send[1]!, { ...(body.publicStatementFor !== undefined && { publicStatementFor: id(body.publicStatementFor) }), content: field(body.content ?? '', '消息', 20_000, true), ...(body.privateTo !== undefined ? { privateTo: memberIds(body.privateTo) } : {}), ...(body.excerptRefs !== undefined ? { excerptRefs: body.excerptRefs as import('../../shared/collaboration.js').MessageExcerpt[] } : {}), ...(body.excerptTargets !== undefined ? { excerptTargets: memberIds(body.excerptTargets) } : {}), ...(body.attachmentIds !== undefined ? { attachmentIds: Array.isArray(body.attachmentIds) ? body.attachmentIds.map(id) : (() => { throw new AppError(400, '附件列表无效。'); })() } : {}), ...(body.replyTo ? { replyTo: id(body.replyTo) } : {}), requestId: field(body.requestId, '请求标识', 200), ...(body.deliveryMode ? { deliveryMode: body.deliveryMode as 'next_turn' | 'continue_current' } : {}), ...(body.resolveWhenIdle ? { resolveWhenIdle: true } : {}) }, () => {
+          if (body.responsibilityGuard !== undefined && typeof body.responsibilityGuard !== 'boolean') throw new AppError(400, '责任保障选项必须为布尔值。');
+          const result = store.projects.submit(send[1]!, { ...(body.responsibilityGuard !== undefined && {responsibilityGuard:body.responsibilityGuard as boolean}), ...(body.publicStatementFor !== undefined && { publicStatementFor: id(body.publicStatementFor) }), content: field(body.content ?? '', '消息', 20_000, true), ...(body.privateTo !== undefined ? { privateTo: memberIds(body.privateTo) } : {}), ...(body.excerptRefs !== undefined ? { excerptRefs: body.excerptRefs as import('../../shared/collaboration.js').MessageExcerpt[] } : {}), ...(body.excerptTargets !== undefined ? { excerptTargets: memberIds(body.excerptTargets) } : {}), ...(body.attachmentIds !== undefined ? { attachmentIds: Array.isArray(body.attachmentIds) ? body.attachmentIds.map(id) : (() => { throw new AppError(400, '附件列表无效。'); })() } : {}), ...(body.replyTo ? { replyTo: id(body.replyTo) } : {}), requestId: field(body.requestId, '请求标识', 200), ...(body.deliveryMode ? { deliveryMode: body.deliveryMode as 'next_turn' | 'continue_current' } : {}), ...(body.resolveWhenIdle ? { resolveWhenIdle: true } : {}) }, () => {
             const preview = previews.state(send[1]!);
             return preview.mode === 'service' && preview.status === 'running';
           });

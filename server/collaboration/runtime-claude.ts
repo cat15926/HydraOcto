@@ -1,6 +1,7 @@
+import { failureEvent, remoteFailure } from './execution-failure.js';
+import { runtimeLifecycle } from './execution-runtime-close.js';
 import type { StopReason } from '../../shared/execution-diagnostics.js';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import {runHostProbe} from './host-probe.js';
 import { anthropicContent } from './runtime-images.js';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -10,7 +11,7 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { RuntimeRequest, RuntimeResult } from '../../shared/collaboration.js';
-import { cliApiSettings, cliEnv, executeTool, JsonProcess, runtimeTools, type Json } from './runtime-common.js';
+import { cliApiSettings, cliEnv, executeTool, JsonProcess, runtimeToolErrorText, runtimeTools, type Json } from './runtime-common.js';
 import { claudeTranscript, projectTranscript, verifyClaudeHistory } from './runtime-session.js';
 import { gatewayPlaceholder, guestProject, type ProjectCli } from './project-vm.js';
 import { claudeCommandApproval } from './native-command-approval.js';
@@ -22,12 +23,18 @@ import { officialProjectNetworkEnv } from './project-official-network.js';
 
 async function createClaudeBridge(request: RuntimeRequest) {
   const token = randomBytes(32).toString('hex');
+  const lifecycle=runtimeLifecycle(request);
+  const listener=lifecycle?.begin({id:'claude-mcp-listener:'+randomUUID(),kind:'host',business:'not_tracked'});
+  const pending=new Set<Promise<unknown>>();
+  let closing:Promise<void>|undefined;
   const bridge = createServer((incoming, outgoing) => {
-    void (async () => {
+    const task=(async () => {
       const auth = incoming.headers.authorization ?? '', expected = `Bearer ${token}`;
       if (incoming.method !== 'POST' || incoming.url !== '/tool' || auth.length !== expected.length || !timingSafeEqual(Buffer.from(auth), Buffer.from(expected))) { outgoing.writeHead(403); outgoing.end(); return; }
+      if(lifecycle&&lifecycle.snapshot().phase!=='active'){outgoing.writeHead(409).end();return;}
       let raw = '';
-      for await (const chunk of incoming) { raw += String(chunk); if (Buffer.byteLength(raw) > 64_000) throw new Error('Tool payload too large.'); }
+      incoming.setEncoding('utf8');
+      for await (const chunk of incoming) { raw += String(chunk); if (Buffer.byteLength(raw) > (request.progressPolicy ? 192_000 : 64_000)) throw new Error('Tool payload too large.'); }
       const input = JSON.parse(raw) as Json;
       let result: unknown;
       if (input.method === 'tools/list') result = { tools: runtimeTools(request) };
@@ -35,13 +42,15 @@ async function createClaudeBridge(request: RuntimeRequest) {
         try {
           const output = await executeTool(request, input.params?.name, input.params?.arguments ?? {}, String(input.id));
           result = { content: [{ type: 'text', text: JSON.stringify(output) }] };
-        } catch { result = { content: [{ type: 'text', text: 'Tool request rejected by platform.' }], isError: true }; }
+        } catch (error) { result = { content: [{ type: 'text', text: runtimeToolErrorText(request,input.params?.name,error,'Tool request rejected by platform.') }], isError: true }; }
       } else { outgoing.writeHead(400); outgoing.end(); return; }
       outgoing.writeHead(200, { 'content-type': 'application/json' }); outgoing.end(JSON.stringify(result));
     })().catch(() => { if (!outgoing.headersSent) outgoing.writeHead(400); outgoing.end(); });
+    if(lifecycle){pending.add(task);void task.finally(()=>pending.delete(task)).catch(()=>{});}
   });
   bridge.requestTimeout = 15_000;
-  await new Promise<void>((resolveListen, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', () => { bridge.removeListener('error', reject); resolveListen(); }); });
+  try{await new Promise<void>((resolveListen, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', () => { bridge.removeListener('error', reject);listener?.started('claude-mcp-listening:'+randomUUID()); resolveListen(); }); });}
+  catch(error){listener?.confirm({proof:'not_started',evidenceId:'claude-mcp-bind-failed:'+randomUUID()});throw error;}
   const address = bridge.address();
   if (!address || typeof address === 'string') throw new Error('MCP bridge could not bind.');
   // Source and compiled layouts both resolve the same checked-in bridge.
@@ -49,12 +58,18 @@ async function createClaudeBridge(request: RuntimeRequest) {
   const bridgePath = existsSync(sourceBridge) ? sourceBridge : resolve(fileURLToPath(new URL('../../../', import.meta.url)), 'scripts/runtime/mcp-bridge.mjs');
   const endpoint = `http://127.0.0.1:${address.port}/tool`;
   const mcpConfig = JSON.stringify({ mcpServers: { platform: { command: process.execPath, args: [bridgePath], env: { ANTHROPIC_API_KEY: '', ANTHROPIC_AUTH_TOKEN: '', COLLAB_SELECTED_RUNTIME_API_KEY: '' } } } });
-  return {mcpConfig, env:{COLLAB_BRIDGE_ENDPOINT:endpoint,COLLAB_BRIDGE_TOKEN:token}, close:async () => {
+  return {mcpConfig, env:{COLLAB_BRIDGE_ENDPOINT:endpoint,COLLAB_BRIDGE_TOKEN:token}, close:() => closing??=(async()=>{
     bridge.closeAllConnections(); await new Promise<void>(resolveClose => bridge.close(() => resolveClose()));
-  }};
+    if(lifecycle){
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      try{
+        await Promise.race([(async()=>{while(pending.size)await Promise.allSettled([...pending]);})(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('MCP callbacks remain unconfirmed.')),3000);timer.unref();})]);
+        listener!.confirm({proof:'host_request_settled',evidenceId:'claude-mcp-closed:'+randomUUID()});
+      }catch(error){listener!.markUnknown('callback_unfinished');throw error;}finally{clearTimeout(timer);}
+    }
+  })()};
 }
 
-const exec=promisify(execFile);
 
 // This CLI version was measured to retry the same Anthropic Messages request
 // on a withheld HTTP response header. It may continue waiting on a stalled body;
@@ -67,7 +82,7 @@ async function privateHeaderTimeout(request:RuntimeRequest,command:string,budget
     request.visibility || request.memberContextMode || !budget || !Number.isSafeInteger(budget) || budget<3)return;
   try{
     const env={...cliEnv(),HOME:request.cwd,CLAUDE_CONFIG_DIR:join(request.cwd,'.claude'),XDG_CONFIG_HOME:request.cwd,XDG_CACHE_HOME:request.cwd};
-    const version=await exec(command,['--version'],{cwd:request.cwd,env,timeout:3000,maxBuffer:2048,signal:request.signal});
+    const version=await runHostProbe(command,['--version'],{cwd:request.cwd,env,timeout:3000,maxBuffer:2048,signal:request.signal},request);
     if(version.stdout.trim()==='2.1.220 (Claude Code)')return Math.min(60_000,Math.floor(budget/3));
   }catch{
     // An unverified CLI keeps its prior transport settings. Explicit cancellation
@@ -91,10 +106,10 @@ export async function invokeClaude(request: RuntimeRequest, command: string, pro
   if (project && request.account.auth === 'cli') {
     const grant = request.workspaceGrant;
     if (!project.officialClaude || !request.projectWork || request.projectReview || request.visibility?.kind === 'private' ||
-        grant?.mode !== 'project-work' || grant.path !== request.cwd || grant.conversationId !== request.conversationId ||
+        (grant?.mode !== 'project-work' && grant?.mode !== 'project-read-only') || grant.path !== request.cwd || grant.conversationId !== request.conversationId ||
         !grant.memberIds?.includes(request.member.id) || request.account.provider !== 'claude' || request.member.accountId !== request.account.id)
       throw new Error('Claude 官方账户缺少本轮项目工作授权。');
-    const email = await officialClaudeIdentity(command,request.signal);
+    const email = await officialClaudeIdentity(command,request.signal,request);
     if (!email) throw new Error(officialClaudeLoginRequired);
     if (request.nativeSessionId) request.onEvent({kind:'session_replaced',detail:{previousSessionId:request.nativeSessionId,beforeInput:true,reason:'Claude 项目工作使用本轮平台上下文。'}});
     const cwd = await mkdtemp(join(await realpath(tmpdir()),'multi-agent-claude-project-'));
@@ -114,7 +129,7 @@ async function invokeClaudeProcess(request: RuntimeRequest, command: string, pro
       resumeId = undefined;
     }
   }
-  const env = official ? await officialProjectNetworkEnv(officialClaudeEnv()) : project ? {} as NodeJS.ProcessEnv : cliEnv();
+  const env = official ? await officialProjectNetworkEnv(officialClaudeEnv(),request) : project ? {} as NodeJS.ProcessEnv : cliEnv();
   const personal = request.roomRuleTurn?.kind === 'player' || request.memberContextMode === 'private' || request.memberContextMode === 'writing';
   if (personal) {
     if(headerTimeout!==undefined)env.API_TIMEOUT_MS=String(headerTimeout);
@@ -141,12 +156,13 @@ async function invokeClaudeProcess(request: RuntimeRequest, command: string, pro
   const bridge = project ? {mcpConfig:JSON.stringify({mcpServers:{platform:official ? {type:'sdk',name:'platform'} : {type:'http',url:gatewayPlaceholder+'/mcp'}}}), env:{}, close:async () => {}} : await createClaudeBridge(request);
   const mcpConfig = bridge.mcpConfig;
   const requestedSessionId = resumeId ?? randomUUID();
-  const confirmFiles = !!project && request.projectWork && request.workspaceGrant?.nativeFileApprovals === true;
+  const readOnlyProject = isNativeProjectReadOnly(request);
+  const confirmFiles = !!project && request.projectWork && !readOnlyProject && request.workspaceGrant?.nativeFileApprovals === true;
   if (confirmFiles && (!api || official)) throw new Error('此账户无法逐次核对原生文件操作。请选用支持文件审批的成员。');
   const gate = new NativeFileApprovals(request);
   const inputUuid = randomUUID();
   let verifiedInput = false;
-  const nativeToolsAllowed = confirmFiles ? ['Read','Glob','Grep','Write','Bash'] : project && !official ? ['Read','Glob','Grep','Edit','Write','Bash'] : [];
+  const nativeToolsAllowed = claudeProjectTools(!!project,!!official,!!confirmFiles,readOnlyProject);
   const platformTools = runtimeTools(request).map(tool => 'mcp__platform__'+tool.name);
   if (official) platformTools.push('mcp__platform__project_command');
   const args = ['--print', '--output-format', 'stream-json', '--include-partial-messages', '--verbose', '--permission-mode', confirmFiles ? 'default' : 'dontAsk', '--tools', nativeToolsAllowed.join(','), '--disable-slash-commands', '--setting-sources', '', '--settings', confirmFiles ? '{"disableAllHooks":true,"permissions":{"ask":["Write","Bash"]}}' : '{"disableAllHooks":true}', '--strict-mcp-config', '--mcp-config', mcpConfig, '--allowedTools', ...nativeToolsAllowed.filter(tool => !confirmFiles || !['Write','Bash'].includes(tool)), ...platformTools, ...(request.member.model ? ['--model', request.member.model] : []), ...(request.member.effort ? ['--effort', request.member.effort] : []), ...(resumeId ? ['--resume', resumeId] : ['--session-id', requestedSessionId])];
@@ -160,7 +176,7 @@ async function invokeClaudeProcess(request: RuntimeRequest, command: string, pro
   if (confirmFiles) args.push('--replay-user-messages','--permission-prompt-tool','stdio');
   const streamInput = Boolean(official || confirmFiles || request.images?.length);
   if (streamInput) args.push('--input-format','stream-json');
-  const proc = new JsonProcess(command, args, { cwd: official?.cwd ?? request.cwd, env: { ...env, ...bridge.env },
+  const proc = new JsonProcess(command, args, { lifecycle:runtimeLifecycle(request), cwd: official?.cwd ?? request.cwd, env: { ...env, ...bridge.env },
     transport: official ? undefined : project?.launch(args, env as Record<string,string>),
     onExit: (code, signal) => request.onEvent(official
       ? {kind:'diagnostic',detail:{observation:'model_process_exit',carrier:'claude-cli',code,signal}}
@@ -168,6 +184,7 @@ async function invokeClaudeProcess(request: RuntimeRequest, command: string, pro
   const control = official && project?.officialClaude ? officialClaudeControl(request,project.officialClaude,proc) : undefined;
   let nativeSessionId: string | undefined, terminal: Json | undefined, text = '', accepted = false, assistantUuid: string | undefined;
   let partialText = '';
+  let characters=0, lastNotice=-Infinity;
   let officialInputSent = false;
   let failed: Error | undefined;
   const stopForMismatch = (reason: StopReason, message: string) => {
@@ -210,7 +227,7 @@ async function invokeClaudeProcess(request: RuntimeRequest, command: string, pro
           ? {behavior:'allow',updatedInput:input} : {behavior:'deny',message:'本次工具操作未获授权。',...(decision === 'cancel' ? {interrupt:true} : {})}}});
         if (decision === 'cancel') request.onNativePermissionCancelled?.();
       };
-      void respond().catch(() => proc.kill('SIGTERM'));
+      void proc.callback(respond).catch(() => proc.kill('SIGTERM'));
       return;
     }
     if (confirmFiles && message.type === 'user' && !terminal && nativeSessionId && message.session_id === nativeSessionId && message.parent_tool_use_id === null) {
@@ -259,6 +276,18 @@ async function invokeClaudeProcess(request: RuntimeRequest, command: string, pro
     if (message.type === 'stream_event' && nativeSessionId && message.session_id === nativeSessionId && !message.parent_tool_use_id && !terminal) {
       const event = message.event;
       if (event?.type === 'message_start') partialText = '';
+      // Count only progress, never read or retain private reasoning text.
+      if (request.progressPolicy && event?.type==='content_block_delta' &&
+          (event.delta?.type==='thinking_delta' || event.delta?.type==='input_json_delta')) {
+        const bytes=event.delta.type==='thinking_delta' ? event.delta.thinking?.length : event.delta.partial_json?.length;
+        if (Number.isSafeInteger(bytes) && bytes>0) {
+          characters+=bytes;
+          if (performance.now()-lastNotice>=10000) {
+            lastNotice=performance.now();
+            request.onEvent({kind:'diagnostic',detail:{observation:'provider_progress',characters}});
+          }
+        }
+      }
       if (event?.type === 'content_block_start' && event.content_block?.type === 'thinking')
         request.onEvent({kind:'diagnostic',detail:{notification:'item/started',itemType:'reasoning'}});
       if (event?.type === 'content_block_delta' && event.delta?.type === 'text_delta' && typeof event.delta.text === 'string') {
@@ -270,6 +299,16 @@ async function invokeClaudeProcess(request: RuntimeRequest, command: string, pro
     if (!official && nativeSessionId && !terminal && !failed && !request.signal.aborted) nativeTools.claude(nativeSessionId, message, confirmFiles && verifiedInput ? inputUuid : undefined);
     if (message.type === 'assistant' || message.type === 'result') {
       if (!nativeSessionId || message.session_id !== nativeSessionId) { stopForMismatch('session_identity', 'Claude response session mismatch.'); return; }
+      // Only errors bound to this exact session may supply structured facts.
+      if (request.progressPolicy && !terminal && (message.error || message.is_error)) {
+        const problem=message.error;
+        const status=problem?.status ?? message.status_code;
+        const code=typeof problem==='string' ? problem : problem?.code ?? problem?.type;
+        const fact=remoteFailure('provider','request',status,code);
+        if (fact.httpStatus || fact.providerCode!==undefined) request.onEvent(failureEvent(fact));
+        // A synthetic error assistant envelope is not model-authored public output.
+        if (message.type==='assistant' && message.error) return;
+      }
       if (!accepted && message.type === 'assistant') { accepted = true; request.onEvent({ kind: 'accepted', detail: { nativeSessionId, evidence: 'assistant message', nativeMessageId: message.message?.id } }); }
       if (message.type === 'assistant') {
         if (confirmFiles && verifiedInput && !terminal && message.parent_tool_use_id === null) {
@@ -333,3 +372,4 @@ async function invokeClaudeProcess(request: RuntimeRequest, command: string, pro
     await bridge.close();
   }
 }
+import {claudeProjectTools,isNativeProjectReadOnly} from './native-project-access.js';

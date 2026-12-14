@@ -1,9 +1,9 @@
-import { execFile } from 'node:child_process';
+import {runtimeLifecycle} from './execution-runtime-close.js';
+import {runHostProbe,type HostProbeScope} from './host-probe.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { promisify } from 'node:util';
 import type { RuntimeRequest } from '../../shared/collaboration.js';
-import { cliEnv, executeTool, JsonProcess, runtimeTools, type Json } from './runtime-common.js';
+import { cliEnv, executeTool, JsonProcess, runtimeToolErrorText, runtimeTools, type Json } from './runtime-common.js';
 import { verifyWorkspace } from './workbench.js';
 
 export interface OfficialClaudeProject {
@@ -16,7 +16,6 @@ const projectCommand = {
   inputSchema: {type:'object', properties:{command:{type:'string',minLength:1,maxLength:16000}}, required:['command'], additionalProperties:false},
 };
 const loginRequired = '请在运行服务的本机终端使用 claude auth login 登录 Claude 订阅账户，然后重试项目工作。';
-const exec = promisify(execFile);
 
 export function officialClaudeEnv(): NodeJS.ProcessEnv {
   const env = cliEnv();
@@ -30,10 +29,10 @@ export function officialClaudeEnv(): NodeJS.ProcessEnv {
 }
 
 /** A public status query, using the same profile and settings policy as the actual CLI. */
-export async function officialClaudeIdentity(command: string, signal?: AbortSignal): Promise<string | undefined> {
+export async function officialClaudeIdentity(command: string, signal?: AbortSignal,scope:HostProbeScope={}): Promise<string | undefined> {
   try {
-    const {stdout} = await exec(command, ['--safe-mode','--setting-sources','','auth','status','--json'],
-      {cwd:'/', env:officialClaudeEnv(), timeout:6000, maxBuffer:16_384, signal});
+    const {stdout} = await runHostProbe(command, ['--safe-mode','--setting-sources','','auth','status','--json'],
+      {cwd:'/', env:officialClaudeEnv(), timeout:6000, maxBuffer:16_384, signal},scope);
     const status = JSON.parse(stdout);
     if (status.loggedIn === true && status.authMethod === 'claude.ai' && status.apiProvider === 'firstParty' &&
         typeof status.email === 'string' && status.email.trim() && status.email.length <= 320) return status.email.trim().toLowerCase();
@@ -72,7 +71,7 @@ export function officialClaudeControl(request: RuntimeRequest, project: Official
     if (method === 'initialize') return result({protocolVersion:'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'platform',version:'1'}});
     if (method === 'ping') return result({});
     if (method === 'tools/list') return result({tools});
-    if (method !== 'tools/call' || !authorized || finished || request.signal.aborted || !names.has(params?.name))
+    if (method !== 'tools/call' || (runtimeLifecycle(request)&&runtimeLifecycle(request)!.snapshot().phase!=='active') || !authorized || finished || request.signal.aborted || !names.has(params?.name))
       return error(-32601,'Tool unavailable for this execution.');
     const callId = 'claude-project:' + JSON.stringify(id);
     if (used.has(callId) || used.size >= 256) return error(-32600,'Tool call already received or invocation limit reached.');
@@ -87,14 +86,17 @@ export function officialClaudeControl(request: RuntimeRequest, project: Official
         const detail = {origin:'platform',name:projectCommand.name,callId,commandDigest:createHash('sha256').update(args.command).digest('hex')};
         request.onEvent({kind:'tool',detail:{...detail,state:'started'}});
         let response;
+        const ticket=runtimeLifecycle(request)?.begin({id:'official-command:'+randomUUID(),kind:'tool',business:'not_tracked'});
+        ticket?.started('official-command-dispatch:'+randomUUID());
         try { response = await project.run(args.command); }
         catch { request.onEvent({kind:'tool',detail:{...detail,state:'unknown'}}); throw new Error(); }
+        finally{ticket?.confirm({proof:'tool_callback_settled',evidenceId:'official-command-settled:'+randomUUID()});}
         request.onEvent({kind:'tool',detail:{...detail,state:response.exitCode === 0 ? 'completed' : 'failed',exitCode:response.exitCode}});
         return result({content:[{type:'text',text:JSON.stringify(response)}],isError:response.exitCode !== 0});
       }
       const value = await executeTool(request,params.name,args,callId);
       return result({content:[{type:'text',text:JSON.stringify(value)}]});
-    } catch { return result({content:[{type:'text',text:'Project tool failed. Inspect the original invocation before repeating commands.'}],isError:true}); }
+    } catch (error) { return result({content:[{type:'text',text:runtimeToolErrorText(request,params.name,error,'Project tool failed. Inspect the original invocation before repeating commands.')}],isError:true}); }
   }
   return {
     close,
@@ -142,11 +144,11 @@ export function officialClaudeControl(request: RuntimeRequest, project: Official
         if (body?.subtype !== 'mcp_message' || body.server_name !== 'platform' || body.message?.jsonrpc !== '2.0') throw new Error();
         return {mcp_response:await mcp(body.message)};
       };
-      void answer().then(response => {
+      void proc.callback(()=>answer().then(response => {
         if (!finished) proc.send({type:'control_response',response:{subtype:'success',request_id:id,response}});
       }, () => {
         if (!finished) proc.send({type:'control_response',response:{subtype:'error',request_id:id,error:'Unsupported project control request.'}});
-      }).catch(() => proc.kill('SIGTERM'));
+      })).catch(() => proc.kill('SIGTERM'));
       return true;
     },
   };

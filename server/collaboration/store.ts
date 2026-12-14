@@ -1,4 +1,11 @@
+import {runtimeMemberContextMode} from './member-context.js';
+import {McpFailure} from './execution-failure.js';
+import {canReportProgress} from './work-progress.js';
+import { isNativeProjectGrant } from '../../shared/collaboration.js';
+import { ExecutionCloseStore, migrateExecutionCloses, type ExecutionReleasePermit } from './execution-close-store.js';
+import type { ExecutionCloseIdentity, ExecutionCloseReceipt, ExecutionLifecycleEvent, ManagedJobOwnerReceipt } from '../../shared/execution-lifecycle.js';
 import { MAX_ROOM_MEMBERS } from '../../shared/room-limits.js';
+import { safeToolDiagnostic } from './tool-diagnostics.js';
 import { requestedEvidenceField, requestedItemNames } from './item-evidence.js';
 import { externalTargets } from './external-operations.js';
 import { requestsCiRepair, validateCiRepair } from './project-pulls.js';
@@ -33,6 +40,7 @@ import { FactorService, migrateFactors } from './factors.js';
 import { RoomRules } from './room-rules.js';
 import { WerewolfRules, playerEvidence } from './werewolf.js';
 import { canRequestPublicStatement, freezeMemberContext, requiresFreshMemberContext, validateMemberContext } from './member-context.js';
+import {ResponsibilityActionService,migrateResponsibilityActions} from './responsibility-actions.js';
 import { migrateObligations } from './obligations.js';
 import { OrdinaryTaskService } from './tasks.js';
 
@@ -47,7 +55,11 @@ interface FailureProof { sourceId: string; responseId: string; invocationId: str
 
 /** One SQLite transaction covers each domain transition; no provider calls inside. */
 import { ObligationService } from './obligations.js';
-import type { ObligationDelegation } from '../../shared/obligations.js';
+import type { ObligationDelegation, ObligationDelegationInput } from '../../shared/obligations.js';
+
+class GuardAdmissionFailure extends Error {
+  constructor(readonly sourceId: string, readonly cause: unknown) { super('责任登记未完成，尚未启动成员。请查看原因后重验此投递。'); }
+}
 
 export class CollaborationStore {
   readonly factors: FactorService;
@@ -55,6 +67,8 @@ export class CollaborationStore {
   readonly roomRules = new RoomRules([this.werewolf]);
   readonly versionPackages: VersionPackageService;
   readonly obligations: ObligationService;
+  readonly responsibilityActions: ResponsibilityActionService;
+  private readonly executionCloses: ExecutionCloseStore;
   readonly db;
   readonly roomMembers: RoomMemberService;
   readonly tasks: OrdinaryTaskService;
@@ -70,17 +84,28 @@ export class CollaborationStore {
   readonly memory: MemoryService;
   readonly cross: CrossConversationService; readonly actions: ActionService;
   private listeners = new Set<(events: CollaborationEvent[]) => void>();
+  private cancellationListeners = new Set<(invocationIds: readonly string[]) => void>();
   private emitted: CollaborationEvent[] | undefined;
-  constructor(readonly owner: Store, readonly options: { externalOperations?: import('./external-operations.js').ExternalOperationAdapter; mcpReaders?: McpReaders; workspace?: string; artifactDir?: string; singleProjectVm?: boolean; clock?: () => number; projectWorkAvailability?: (member: Member, account: CollaborationAccount, grant?: Conversation['workspaceGrant']) => { available: boolean; reason?: string } } = {}) {
+  constructor(readonly owner: Store, readonly options: { executionClosePolicy?: 'drain-v1'; atomicFollowup?: boolean; externalOperations?: import('./external-operations.js').ExternalOperationAdapter; mcpReaders?: McpReaders; workspace?: string; artifactDir?: string; singleProjectVm?: boolean; clock?: () => number; workspaceChangeBlock?: (conversationId:string) => import('../../shared/project-preview.js').WorkspaceChangeBlock | undefined; projectWorkAvailability?: (member: Member, account: CollaborationAccount, grant?: Conversation['workspaceGrant']) => { available: boolean; reason?: string; projectReadOnly?: true } } = {}) {
     this.db = owner.db;
+    this.executionCloses = new ExecutionCloseStore({db:this.db,tx:fn=>this.tx(fn),invocation:id=>this.invocation(id),contract:id=>this.contract(id),
+      saveInvocation:i=>this.saveInvocation(i),event:(cid,type,data)=>this.event(cid,type,data),validateJobAuthorization:id=>{this.requireProjectCapability(id,'projectPreview');},released:i=>{
+        if(terminal.has(i.status)&&i.acceptance==='accepted')this.cooperation.observeTerminalEvidence(i);
+        this.tasks.onInvocationChanged(i);
+      }});
     this.factors = new FactorService(this);
     this.versionPackages = new VersionPackageService(this);
     this.roomMembers = new RoomMemberService(this.db);
     this.obligations = new ObligationService(this);
+    this.responsibilityActions = new ResponsibilityActionService(this);
     this.tasks = new OrdinaryTaskService({ db: this.db, tx: fn => this.tx(fn), command: (key, input, fn) => this.command(key, input, fn),
       invocation: key => this.invocation(key), saveInvocation: i => this.saveInvocation(i), contract: key => this.contract(key), addSource: input => this.addSource(input),
       memberInstance: (cid,id) => this.roomMembers.resolve(cid,id), isCurrent: member => this.roomMembers.isCurrent(member),
       settleOffer: h => this.obligations.settleHandoffOffer(h),
+      assertObligationHandoff: (o,invocationId,callId) => {
+        const pending=this.responsibilityActions.unresolvedFor(o,{...(invocationId && callId && {excludeAttempt:{invocationId,callId}})});
+        if(pending.length)throw safeToolDiagnostic('action_attention_required');
+      },
       message: (conversationId, content, sourceId) => this.addMessage({ conversationId, content, sourceId, author: 'system' }), event: (conversationId, type, data) => this.event(conversationId, type, data) });
     this.artifacts = new ArtifactService({ db: this.db, tasks: this.tasks, tx: fn => this.tx(fn), command: (key, input, fn) => this.command(key, input, fn), invocation: key => this.invocation(key), contract: key => this.contract(key), addSource: input => this.addSource(input), event: (cid, type, data) => this.event(cid, type, data) }, options.artifactDir ?? resolve('.local-data/collaboration-artifacts'), options.workspace ?? '');
     this.interactions = new InteractionService(this.artifacts, id => this.checkNativeFilePermission(id), id => { this.requireProjectCapability(id,'gitDelivery'); return true; });
@@ -162,18 +187,20 @@ export class CollaborationStore {
         id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES cc_conversations(id),
         state TEXT NOT NULL, value TEXT NOT NULL
       ); CREATE INDEX IF NOT EXISTS cc_project_intents_pending ON cc_project_intents(conversation_id,state)`);
-      if (version > 18) throw new AppError(503, '数据库版本较新，当前服务不能安全启动。', 'schema_not_supported');
+      if (version > 22) throw new AppError(503, '数据库版本较新，当前服务不能安全启动。', 'schema_not_supported');
       this.db.prepare('INSERT OR IGNORE INTO cc_meta VALUES(?,?)').run('configuration_revision', 1);
       this.roomMembers.migrate(version < 14);
       migrateObligations(this.db);
+      migrateResponsibilityActions(this.db);
+      migrateExecutionCloses(this.db);
       migrateFactors(this.db);
       migrateOpinions(this.db);
       migrateVersionPackages(this.db);
       this.db.exec(`CREATE TABLE IF NOT EXISTS cc_obligation_wait_wakes(
         wait_id TEXT PRIMARY KEY, obligation_id TEXT NOT NULL REFERENCES cc_obligations(id),
         source_id TEXT NOT NULL UNIQUE REFERENCES cc_sources(id), event_key TEXT NOT NULL, value TEXT NOT NULL)`);
-      if (version === 18) return;
-      if (version >= 2) { this.db.exec('UPDATE cc_schema SET version=18'); return; }
+      if (version === 22) return;
+      if (version >= 2) { this.db.exec('UPDATE cc_schema SET version=22'); return; }
       for (const table of ['cc_members', 'cc_accounts', 'cc_conversations']) for (const row of this.rows<{ id: string; revision?: number }>(table)) { row.revision ??= 1; this.put(table, row); }
       for (const row of this.db.prepare('SELECT rowid,value FROM cc_messages').all() as { rowid: number; value: string }[]) {
         const m = JSON.parse(row.value) as ConversationMessage; m.sequence = Number(row.rowid); this.put('cc_messages', m);
@@ -190,7 +217,7 @@ export class CollaborationStore {
         this.db.prepare('INSERT INTO cc_contracts VALUES(?,?,?)').run(c.id, i.id, JSON.stringify(c));
         i.contractId = c.id; this.put('cc_invocations', i);
       }
-      this.db.exec('DELETE FROM cc_schema; INSERT INTO cc_schema VALUES(18)');
+      this.db.exec('DELETE FROM cc_schema; INSERT INTO cc_schema VALUES(22)');
     });
   }
   configurationRevision(): number { return (this.db.prepare('SELECT value FROM cc_meta WHERE key=?').get('configuration_revision') as { value: number }).value; }
@@ -224,9 +251,10 @@ export class CollaborationStore {
     const projectWork = snapshotOrigin === 'admission' && source.projectWork === true;
     if (projectWork) this.verifyProjectWork(source, i.memberId, detail.conversation.workspaceGrant);
     // A repair admitted after an upgrade inherits the original author's tool policy.
-    const projectNpmChecks = projectWork && (!source.projectRepair ||
+    const projectAuthor = projectWork && detail.conversation.workspaceGrant?.mode === 'project-work';
+    const projectNpmChecks = projectAuthor && (!source.projectRepair ||
       this.contract(source.projectRepair.authorInvocationId).projectNpmChecks === true);
-    const mayProposeProject = snapshotOrigin === 'admission' && !source.publicStatement && source.kind === 'user' && !source.projectConsultation &&
+    const mayProposeProject = snapshotOrigin === 'admission' && !source.responsibilityGuard && !source.publicStatement && source.kind === 'user' && !source.projectConsultation &&
       !source.projectFollowupOf && !source.projectReview && !projectWork && !source.visibility && !source.excerptRefs?.length && !detail.conversation.importedFor &&
       ['claude-cli','codex-app-server'].includes(i.member.carrier);
     const grant = detail.conversation.workspaceGrant;
@@ -260,8 +288,19 @@ export class CollaborationStore {
       !requiresFreshMemberContext(memberContext) && snapshotOrigin==='admission' ? source.finalTextPolicy ?? (returningField && 'registered-v1') : undefined;
     const itemEvidenceField=ordinaryEvidence && finalTextPolicy ? source.itemEvidenceField ?? returningField : undefined;
     const itemNames=itemEvidenceField ? source.itemNames ?? returningEvidence?.itemNames : undefined;
-    return { ...(reportAcceptancePolicy && {reportAcceptancePolicy}), ...(itemNames && {itemNames:[...itemNames]}), ...(roomPublicationRootId && {roomPublicationRootId}), ...(itemEvidenceField && {itemEvidenceField}), ...(collectionOwnerPolicy && {collectionOwnerPolicy}), ...(finalTextPolicy && {finalTextPolicy}), ...(deliveryEvidencePolicy && {deliveryEvidencePolicy}), ...(externalScope && {externalScope}), ...(coordinationPolicy && source.roomRuleTurn && {roomRuleTurn: source.roomRuleTurn}), ...(coordinationPolicy && source.packageReplyReceipt && {packageReplyReceipt:true as const}), ...(coordinationPolicy && {coordinationPolicy}), ...(roomMember && !source.visibility && !source.publicStatement && !source.projectWork && !source.projectReview && source.handoffPolicy && {handoffPolicy:source.handoffPolicy}), ...(roomMember && canRequestPublicStatement(source) && {mayRequestPublicStatement: true as const}), ...(memberContext && { memberContext }), ...(roomMember && {roomMember}), ...(obligationPolicy && {obligationPolicy: true as const, continuationPolicy: source.continuationPolicy}), id: id(), invocationId: i.id, primarySourceId: source.id, ...((publicProject || peerBrowser) && {projectBrowser:true as const}), ...(publicProject ? {webResearch:true as const,projectPreview:true as const} : {}),
-      ...((publicProject || source.projectCiRepair) && projectWork ? {gitDelivery:true as const} : {}), ...(mayProposeProject ? { mayProposeProject: true as const } : {}), ...(projectWork ? { projectWork: true as const, projectContinuity: true as const, mayRequestProjectReview:true as const, mayExportProjectFile:true as const, mayRunProjectNpmTest:true as const, ...(projectNpmChecks ? {projectNpmChecks:true as const} : {}) } : {}), ...(snapshotOrigin === 'admission' && source.projectReview ? {projectReview: structuredClone(source.projectReview)} : {}), behaviorVersion: '0.11.0', ...(snapshotOrigin === 'admission' && { crossDisclosure: 'excerpt-only-v1' as const }), visibility: source.visibility, visibilityEpoch: this.visibility.epoch(), materialDigest: textDigest(JSON.stringify({ content: this.visibility.sourceContent(source), refs: source.excerptRefs, visibility: source.visibility })), memorySnapshot: source.roomRuleTurn?.kind==='player' || requiresFreshMemberContext(memberContext) ? [] : this.memory.snapshot(i.conversationId, i.memberId, source.visibility), routingDecisionId: routing?.id, routingPolicyVersion: routing?.policyVersion ?? 'a2a-exact-v1', contextPolicyVersion: 'bounded-visible-context-v5', toolPolicyVersion: 'cross-action-v1', adapterCapabilityVersion: 'native-continuity-v1', memberSnapshot: structuredClone(i.member), accountMetadataSnapshot: this.accountFor(i.id), workspaceScope: detail.conversation.workspaceGrant?.path ?? this.options.workspace ?? '', ...(detail.conversation.workspaceGrant ? { workspaceGrant: structuredClone(detail.conversation.workspaceGrant) } : {}), roster: this.members().filter(m => detail.conversation.memberIds.includes(m.id)), historyCutoff: cutoff, historyMessageIds, historySnapshot, historySourceSnapshots, sourceRevision: source.revision, sourceDigest: hash(source.content), ...(source.taskRef ? { taskSnapshot: this.tasks.getTask(source.taskRef.taskId) } : {}), ...(source.reviewRef ? { reviewSnapshot: this.artifacts.review(source.reviewRef.reviewId) } : {}), createdAt: now(), snapshotOrigin };
+    const followupPolicy = snapshotOrigin === 'admission' && obligationPolicy && reportAcceptancePolicy &&
+      !requiresFreshMemberContext(memberContext) ? source.followupPolicy : undefined;
+    const reportOutcomeReviewPolicy = followupPolicy ? source.reportOutcomeReviewPolicy : undefined;
+    const responsibilityReferencePolicy = reportOutcomeReviewPolicy ? source.responsibilityReferencePolicy : undefined;
+    const waitPresentationPolicy = followupPolicy ? source.waitPresentationPolicy : undefined;
+    const responsibilityGuard = followupPolicy ? source.responsibilityGuard : undefined;
+    const toolGuidancePolicy = followupPolicy ? source.toolGuidancePolicy : undefined;
+    const reportContinuationPolicy = toolGuidancePolicy ? source.reportContinuationPolicy : undefined;
+    const actionCustodyPolicy = toolGuidancePolicy ? source.actionCustodyPolicy : undefined;
+    const verificationPolicy = toolGuidancePolicy ? source.verificationPolicy : undefined;
+    const verificationSnapshot = verificationPolicy ? this.obligations.verificationSnapshot(source.id,i.memberId) : undefined;
+    return { ...(snapshotOrigin==='admission' && source.progressPolicy && {progressPolicy:source.progressPolicy}), ...(source.executionClosePolicy && {executionClosePolicy:source.executionClosePolicy}), ...(verificationSnapshot && {verificationSnapshot}), ...(verificationPolicy && {verificationPolicy}), ...(actionCustodyPolicy && {actionCustodyPolicy}), ...(reportContinuationPolicy && {reportContinuationPolicy}), ...(toolGuidancePolicy && {toolGuidancePolicy}), ...(responsibilityGuard && {responsibilityGuard}), ...(waitPresentationPolicy && {waitPresentationPolicy}), ...(responsibilityReferencePolicy && {responsibilityReferencePolicy}), ...(reportOutcomeReviewPolicy && {reportOutcomeReviewPolicy}), ...(followupPolicy && {followupPolicy}), ...(reportAcceptancePolicy && {reportAcceptancePolicy}), ...(itemNames && {itemNames:[...itemNames]}), ...(roomPublicationRootId && {roomPublicationRootId}), ...(itemEvidenceField && {itemEvidenceField}), ...(collectionOwnerPolicy && {collectionOwnerPolicy}), ...(finalTextPolicy && {finalTextPolicy}), ...(deliveryEvidencePolicy && {deliveryEvidencePolicy}), ...(externalScope && {externalScope}), ...(coordinationPolicy && source.roomRuleTurn && {roomRuleTurn: source.roomRuleTurn}), ...(coordinationPolicy && source.packageReplyReceipt && {packageReplyReceipt:true as const}), ...(coordinationPolicy && {coordinationPolicy}), ...(roomMember && !source.visibility && !source.publicStatement && !source.projectWork && !source.projectReview && source.handoffPolicy && {handoffPolicy:source.handoffPolicy}), ...(roomMember && canRequestPublicStatement(source) && {mayRequestPublicStatement: true as const}), ...(memberContext && { memberContext }), ...(roomMember && {roomMember}), ...(obligationPolicy && {obligationPolicy: true as const, continuationPolicy: source.continuationPolicy}), id: id(), invocationId: i.id, primarySourceId: source.id, ...((publicProject || peerBrowser) && {projectBrowser:true as const}), ...(publicProject ? {webResearch:true as const,projectPreview:true as const} : {}),
+      ...((publicProject || source.projectCiRepair) && projectWork ? {gitDelivery:true as const} : {}), ...(mayProposeProject ? { mayProposeProject: true as const } : {}), ...(projectWork ? { projectWork: true as const, ...(source.projectAccessMode && {projectAccessMode:source.projectAccessMode}), projectContinuity: true as const, ...(projectAuthor ? {mayRequestProjectReview:true as const, mayExportProjectFile:true as const, mayRunProjectNpmTest:true as const, ...(projectNpmChecks ? {projectNpmChecks:true as const} : {})} : {}) } : {}), ...(snapshotOrigin === 'admission' && source.projectReview ? {projectReview: structuredClone(source.projectReview)} : {}), behaviorVersion: '0.11.0', ...(snapshotOrigin === 'admission' && { crossDisclosure: 'excerpt-only-v1' as const }), visibility: source.visibility, visibilityEpoch: this.visibility.epoch(), materialDigest: textDigest(JSON.stringify({ content: this.visibility.sourceContent(source), refs: source.excerptRefs, visibility: source.visibility })), memorySnapshot: source.roomRuleTurn?.kind==='player' || requiresFreshMemberContext(memberContext) ? [] : this.memory.snapshot(i.conversationId, i.memberId, source.visibility), routingDecisionId: routing?.id, routingPolicyVersion: routing?.policyVersion ?? 'a2a-exact-v1', contextPolicyVersion: 'bounded-visible-context-v5', toolPolicyVersion: 'cross-action-v1', adapterCapabilityVersion: 'native-continuity-v1', memberSnapshot: structuredClone(i.member), accountMetadataSnapshot: this.accountFor(i.id), workspaceScope: detail.conversation.workspaceGrant?.path ?? this.options.workspace ?? '', ...(detail.conversation.workspaceGrant ? { workspaceGrant: structuredClone(detail.conversation.workspaceGrant) } : {}), roster: this.members().filter(m => detail.conversation.memberIds.includes(m.id)), historyCutoff: cutoff, historyMessageIds, historySnapshot, historySourceSnapshots, sourceRevision: source.revision, sourceDigest: hash(source.content), ...(source.taskRef ? { taskSnapshot: this.tasks.getTask(source.taskRef.taskId) } : {}), ...(source.reviewRef ? { reviewSnapshot: this.artifacts.review(source.reviewRef.reviewId) } : {}), createdAt: now(), snapshotOrigin };
   }
   private verifyProjectWork(source: SourceWork, memberId: string, grant: Conversation['workspaceGrant']) {
     const conversation = this.workbench.conversation(source.conversationId);
@@ -279,8 +318,8 @@ export class CollaborationStore {
     }
     if (!source.projectWork || (source.kind !== 'user' && !source.projectRepair && !source.projectCiRepair && !resumed) || source.visibility?.kind === 'private' || source.excerptRefs?.length ||
         conversation.deletedAt || conversation.archivedAt || !conversation.memberIds.includes(memberId) ||
-        !grant || grant.mode !== 'project-work' || grant.conversationId !== source.conversationId ||
-        !current || current.mode !== 'project-work' || current.revision !== source.projectGrantRevision ||
+        !isNativeProjectGrant(grant) || grant.mode !== (source.projectAccessMode ?? 'project-work') || grant.conversationId !== source.conversationId ||
+        !isNativeProjectGrant(current) || current.mode !== grant.mode || current.revision !== source.projectGrantRevision ||
         canonical(current) !== canonical(grant) || !grant.memberIds?.includes(memberId) || !binding || grant.memberBindings?.[memberId] !== binding) {
       throw new AppError(409, '原委托的成员、目录或授权已变化，请核对项目后再发起工作。', 'project_grant_changed');
     }
@@ -318,6 +357,7 @@ export class CollaborationStore {
     return rows.map(row => (JSON.parse(row.value) as AcceptanceEvidence).detail);
   }
   private validateContract(c: ExecutionContractSnapshot): void {
+    this.obligations.validateInvocation(c.invocationId);
     if (c.roomMember) {
       const run = this.invocation(c.invocationId);
       this.roomMembers.assertCurrent(c.roomMember, run.conversationId, run.memberId);
@@ -343,7 +383,16 @@ export class CollaborationStore {
     try { this.owner.assertLease(); result = fn(); this.db.exec('COMMIT'); events = this.emitted; }
     catch (e) { this.db.exec('ROLLBACK'); throw e; }
     finally { this.emitted = undefined; }
+    // Capture immutable committed identities before ordinary listeners can mutate their view.
+    const cancellations = Object.freeze([...new Set(events!.flatMap(event =>
+      event.type === 'invocation.cancel_requested' && typeof event.data.invocationId === 'string'
+        ? [event.data.invocationId] : []))]);
     for (const listener of this.listeners) { try { listener(events!); } catch { /* Replay committed events. */ } }
+    // Aborting an execution can synchronously persist more lifecycle events. Deliver the
+    // complete original batch to every ordinary listener first, preserving event order.
+    if (cancellations.length) for (const listener of this.cancellationListeners) {
+      try { listener(cancellations); } catch { /* Durable cancellation remains recoverable by the Engine poll. */ }
+    }
     return result!;
   }
   private rows<T>(table: string, where = '', args: SQLInputValue[] = []): T[] { return (this.db.prepare(`SELECT value FROM ${table} ${where}`).all(...args) as { value: string }[]).map(r => JSON.parse(r.value) as T); }
@@ -354,6 +403,10 @@ export class CollaborationStore {
     this.emitted!.push({ id: Number(inserted.lastInsertRowid), conversationId, type, data, createdAt });
   }
   subscribe(listener: (events: CollaborationEvent[]) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+  /** Synchronous notification after commit and ordinary event publication; never on rollback. */
+  subscribeCancellation(listener: (invocationIds: readonly string[]) => void): () => void {
+    this.cancellationListeners.add(listener); return () => this.cancellationListeners.delete(listener);
+  }
   events(after = 0, conversationId?: string, limit = -1): CollaborationEvent[] {
     const rows = this.db.prepare(`SELECT * FROM cc_events WHERE id>? ${conversationId ? 'AND conversation_id=?' : ''} ORDER BY id LIMIT ?`).all(...(conversationId ? [after, conversationId, limit] : [after, limit])) as { id: number; conversation_id: string; type: string; data: string; created_at: string }[];
     return rows.map(r => ({ id: Number(r.id), conversationId: r.conversation_id, type: r.type, data: JSON.parse(r.data), createdAt: r.created_at }));
@@ -398,8 +451,8 @@ export class CollaborationStore {
   private command<T>(requestId: string, input: unknown, work: () => T): { result: T; replayed: boolean } {
     checkText(requestId, 'requestId', 250); const digest = hash(input);
     const old = this.db.prepare('SELECT digest,result FROM cc_commands WHERE request_id=?').get(requestId) as { digest: string; result: string } | undefined;
-    if (old) { if (old.digest !== digest) throw new AppError(409, 'Request ID has different content.', 'idempotency_conflict'); return { result: JSON.parse(old.result) as T, replayed: true }; }
-    const result = work(); this.db.prepare('INSERT INTO cc_commands VALUES(?,?,?)').run(requestId, digest, JSON.stringify(result)); return { result, replayed: false };
+    if (old) { if (old.digest !== digest) throw new AppError(409, 'Request ID has different content.', 'idempotency_conflict'); const result=JSON.parse(old.result) as T; this.responsibilityActions.onCommandCommitted(requestId,result); return { result, replayed: true }; }
+    const result = work(); this.db.prepare('INSERT INTO cc_commands VALUES(?,?,?)').run(requestId, digest, JSON.stringify(result)); this.responsibilityActions.onCommandCommitted(requestId,result,true); return { result, replayed: false };
   }
   create(input: CreateConversation): { conversation: Conversation; replayed: boolean } {
     checkText(input.title, 'title', 200);
@@ -481,8 +534,24 @@ export class CollaborationStore {
     const routing = resolveRouting({ content, conversation: detail.conversation, members: this.members(), messages, responses: detail.responses, historyCursor: this.messageCursor(conversationId), configurationRevision: this.configurationRevision() });
     return { id: hash({ conversationId, content, ...routing }), ...routing };
   }
+  validateResponsibilityGuardInput(conversationId: string, input: SendMessage): void {
+    if (input.responsibilityGuard !== undefined && typeof input.responsibilityGuard !== 'boolean')
+      throw new AppError(400,'责任保障选项必须为布尔值。');
+    if (!input.responsibilityGuard) return;
+    // A replay keeps its original response; command comparison below still rejects changed input.
+    if (this.db.prepare('SELECT 1 FROM cc_commands WHERE request_id=?').get('message:'+input.requestId)) return;
+    const acceptedIntent=this.db.prepare('SELECT 1 FROM cc_commands WHERE request_id=?').get('project-submit:'+input.requestId);
+    if (this.options.atomicFollowup !== true && !acceptedIntent)
+      throw new AppError(409,'当前服务未启用责任保障。请保留草稿，待服务支持后发送。','responsibility_guard_unavailable');
+    const c=this.get<Conversation>('cc_conversations',conversationId);
+    if (c.collaborationMode!=='continuous' || c.importedFor || input.privateTo || input.excerptRefs || input.excerptTargets || input.publicStatementFor)
+      throw new AppError(400,'责任保障目前用于持续协作中的公开委托；当前发送范围不支持，请保留原消息选择其他方式。','responsibility_guard_scope');
+    if (!input.content.trim()) throw new AppError(400,'请写明本条任务，再启用责任保障；附件会随原委托提供。');
+    if (input.deliveryMode==='continue_current') throw new AppError(400,'责任保障需要单独接单，请选择下一轮发送。','responsibility_guard_append');
+  }
   send(conversationId: string, input: SendMessage, project?: { routing: RoutingDecision; work: boolean; origin?: SourceWork['projectFollowupOf'] }): { source: SourceWork; routing?: RoutingDecision; replayed: boolean } {
     checkText(input.requestId, 'requestId', 200);
+    this.validateResponsibilityGuardInput(conversationId,input);
     return this.tx(() => {
       const result = this.command(`message:${input.requestId}`, { conversationId, ...input }, () => {
         const c = this.get<Conversation>('cc_conversations',conversationId);
@@ -502,11 +571,12 @@ export class CollaborationStore {
             historyCursor: this.messageCursor(c.id), configurationRevision: this.configurationRevision() };
         } else if (project && !visibility) routing = structuredClone(project.routing);
         else if (!visibility && !input.resolveWhenIdle) { try { routing = this.previewRoute(conversationId, routingContent); } catch (e) { if (!(e instanceof AppError) || e.code !== 'no_routable_member') throw e; } }
-        const source = this.addSource({ conversationId, kind: 'user', ...(input.publicStatementFor && { publicStatement: true }), content, routingContent, attachmentIds:input.attachmentIds, visibility, excerptRefs: input.excerptRefs, replyTo: input.replyTo, requestedTargets: routing?.targets ?? [], depth: 0, ...(routing ? {} : { bindingState: 'unresolved' as const }) });
+        const source = this.addSource({ conversationId, kind: 'user', ...(input.responsibilityGuard && {responsibilityGuard:'required-v1' as const}), ...(input.publicStatementFor && { publicStatement: true }), content, routingContent, attachmentIds:input.attachmentIds, visibility, excerptRefs: input.excerptRefs, replyTo: input.replyTo, requestedTargets: routing?.targets ?? [], depth: 0, ...(routing ? {} : { bindingState: 'unresolved' as const }) });
         if (project?.work && !visibility) {
-          source.projectWork = true; source.projectGrantRevision = c.workspaceGrant!.revision;
-          if (requestsCiRepair(input.content)) source.allowCiRepair=true;
-          if (!project.origin && source.requestedTargets.length === 1 && requestsReviewRevision(input.content)) source.allowReviewRevision = true;
+          if (!isNativeProjectGrant(c.workspaceGrant)) throw new AppError(409,'缺少原生项目权限。','project_grant_changed');
+          source.projectWork = true; source.projectAccessMode = c.workspaceGrant.mode; source.projectGrantRevision = c.workspaceGrant.revision;
+          if (c.workspaceGrant.mode === 'project-work' && requestsCiRepair(input.content)) source.allowCiRepair=true;
+          if (c.workspaceGrant.mode === 'project-work' && !project.origin && source.requestedTargets.length === 1 && requestsReviewRevision(input.content)) source.allowReviewRevision = true;
         }
         if (project && !project.work) source.projectConsultation = true;
         if (project?.origin) source.projectFollowupOf = project.origin;
@@ -518,7 +588,7 @@ export class CollaborationStore {
         source.routingContent = routingContent; source.attachmentIds = input.attachmentIds; this.put('cc_sources', source);
         if (routing) { routing.id = id(); routing.sourceId = source.id; source.routingDecisionId = routing.id;
         this.db.prepare('INSERT INTO cc_routing VALUES(?,?,?)').run(routing.id, source.id, JSON.stringify(routing)); this.put('cc_sources', source); }
-        this.cooperation.bindContinuation(source, project && !project.work ? 'next_turn' : input.deliveryMode);
+        if (!source.responsibilityGuard) this.cooperation.bindContinuation(source, project && !project.work ? 'next_turn' : input.deliveryMode);
         this.addMessage({ conversationId, author: 'user', sourceId: source.id, content: input.content, attachmentIds: input.attachmentIds, replyTo: input.replyTo, visibility, excerptRefs: input.excerptRefs }); return source;
       }); if (!result.replayed) this.cooperation.newUserInput(conversationId, result.result.requestedTargets); return { source: result.result, routing: this.rows<RoutingDecision>('cc_routing', 'WHERE source_id=?', [result.result.id])[0], replayed: result.replayed };
     });
@@ -548,7 +618,7 @@ export class CollaborationStore {
     this.put('cc_messages',message);
     this.factors.recordMessage(message);
   }
-  private addSource(input: Pick<SourceWork, 'conversationId' | 'kind' | 'content' | 'requestedTargets' | 'depth'> & Partial<Pick<SourceWork, 'id' | 'routingContent' | 'attachmentIds' | 'parentInvocationId' | 'authorMemberId' | 'roomRuleTurn' | 'taskRef' | 'handoffPolicy' | 'reviewRef' | 'projectReview' | 'projectWork' | 'projectGrantRevision' | 'projectRepair' | 'projectCiRepair' | 'bindingState' | 'groupId' | 'visibility' | 'publicStatement' | 'excerptRefs' | 'replyTo' | 'crossRef' | 'actionRef'>> & {coordinationOriginSourceId?: string; statementSlot?:string; retryStatement?:string}): SourceWork {
+  private addSource(input: Pick<SourceWork, 'conversationId' | 'kind' | 'content' | 'requestedTargets' | 'depth'> & Partial<Pick<SourceWork, 'id' | 'executionClosePolicy' | 'responsibilityGuard' | 'routingContent' | 'attachmentIds' | 'parentInvocationId' | 'authorMemberId' | 'roomRuleTurn' | 'taskRef' | 'handoffPolicy' | 'reviewRef' | 'projectReview' | 'projectWork' | 'projectAccessMode' | 'projectGrantRevision' | 'projectRepair' | 'projectCiRepair' | 'bindingState' | 'groupId' | 'visibility' | 'publicStatement' | 'excerptRefs' | 'replyTo' | 'crossRef' | 'actionRef'>> & {coordinationOriginSourceId?: string; statementSlot?:string; retryStatement?:string}): SourceWork {
     const conversation = this.get<Conversation>('cc_conversations', input.conversationId);
     if ((!input.requestedTargets.length && !(input.bindingState === 'unresolved' && input.kind === 'user')) || input.requestedTargets.some(t => !conversation.memberIds.includes(t))) throw new AppError(400, 'Targets must belong to this conversation.');
     const sequence = Number((this.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM cc_sources').get() as { n: number }).n);
@@ -560,9 +630,18 @@ export class CollaborationStore {
     const issuerPolicy = parent && this.contract(parent.id).handoffPolicy;
     const handoffPolicy = continuation && (!parent || issuerPolicy)
       ? input.handoffPolicy ?? (!parent || issuerPolicy === 'consent-v2' ? 'consent-v2' : 'consent-v1') : undefined;
-    const {coordinationOriginSourceId, statementSlot, retryStatement, ...sourceInput} = input;
+    const {coordinationOriginSourceId, statementSlot, retryStatement, executionClosePolicy:requestedExecutionClosePolicy, ...sourceInput} = input;
+    Reflect.deleteProperty(sourceInput, 'progressPolicy');
     const origin = coordinationOriginSourceId ? this.get<SourceWork>('cc_sources', coordinationOriginSourceId) : undefined;
     if (origin && origin.conversationId !== conversation.id) throw new AppError(409, '接回来源属于其他会话。');
+    if (input.projectWork && parent && this.contract(parent.id).projectWork) {
+      const inherited = this.contract(parent.id).projectAccessMode;
+      if (input.projectAccessMode && input.projectAccessMode !== (inherited ?? 'project-work') ||
+          origin?.projectWork && (origin.projectAccessMode ?? 'project-work') !== (inherited ?? 'project-work'))
+        throw new AppError(409,'派生项目委托不能改变原执行权限。','project_grant_changed');
+      if (inherited) sourceInput.projectAccessMode = inherited;
+      else delete sourceInput.projectAccessMode;
+    }
     const inheritsCoordination = parent
       ? parent.conversationId === conversation.id && !!this.contract(parent.id).coordinationPolicy
       : origin ? !!origin.coordinationPolicy : input.kind === 'user';
@@ -606,10 +685,55 @@ export class CollaborationStore {
       (!origin || origin.finalTextPolicy==='registered-v1');
     const ownerReviewsReports = continuation && !conversation.importedFor && !roomRuleTurn && !input.visibility &&
       !input.publicStatement && !input.excerptRefs?.length && !input.crossRef && !input.actionRef &&
-      (input.kind==='user' || !!parent || !!origin) &&
+      (input.kind==='user' || !!parent || !!origin || !!input.taskRef && this.options.atomicFollowup === true) &&
       (!parent || this.contract(parent.id).reportAcceptancePolicy==='owner-review-v1') &&
       (!origin || origin.reportAcceptancePolicy==='owner-review-v1');
-    const source: SourceWork = { ...sourceInput, ...(ownerReviewsReports && {reportAcceptancePolicy:'owner-review-v1' as const}), ...(collectForOwner && {collectionOwnerPolicy:'same-execution-v1' as const}), ...(finalText && {finalTextPolicy:'registered-v1' as const}), ...(grounded && {deliveryEvidencePolicy:'source-grounded-v1' as const}), ...(externalScope && {externalScope}), ...(roomRuleTurn && {roomRuleTurn}), ...(packageReplyReceipt && {packageReplyReceipt:true as const}), ...(coordinate && {coordinationPolicy:'decision-material-v1' as const}), handoffPolicy, ...(personal && { memberContextPolicy: 'member-context-v1' as const, ...((!parent || this.visibility.primary(parent.id).expressionPolicy || statementSlot) && {expressionPolicy:'invitation-v1' as const}) }), ...(continuation && {continuationPolicy: 'durable-v1' as const}), ...(instanceBound && {roomPolicy: 'instance-v1' as const}), id: input.id ?? id(), requestedTargets: [...new Set(input.requestedTargets)], bindingState: input.bindingState ?? 'bound', revision: 1, sequence, createdAt: now(), enqueuedAt: new Date(Math.max(Date.now(), ...this.rows<SourceWork>('cc_sources').slice(-1).map(s => Date.parse(s.enqueuedAt ?? s.createdAt) + 1))).toISOString(), priority: 'normal', orderRevision: 1 };
+    // Rollout affects only fresh work. Every continuation inherits its issuing
+    // contract and origin, so a restart/configuration change cannot upgrade it.
+    const atomicFollowup = ownerReviewsReports && !externalScope &&
+      (parent ? this.contract(parent.id).followupPolicy === 'atomic-followup-v1'
+        : origin ? origin.followupPolicy === 'atomic-followup-v1'
+        : (this.options.atomicFollowup === true || input.responsibilityGuard === 'required-v1') && (input.kind === 'user' || !!input.taskRef)) &&
+      (!origin || origin.followupPolicy === 'atomic-followup-v1');
+    const explicitOutcomeReview = atomicFollowup &&
+      (parent ? this.contract(parent.id).reportOutcomeReviewPolicy === 'explicit-v1'
+        : origin ? origin.reportOutcomeReviewPolicy === 'explicit-v1' : true) &&
+      (!origin || origin.reportOutcomeReviewPolicy === 'explicit-v1');
+    const boundReferences = atomicFollowup &&
+      (parent ? this.contract(parent.id).responsibilityReferencePolicy === 'bound-v1'
+        : origin ? origin.responsibilityReferencePolicy === 'bound-v1' : true) &&
+      (!origin || origin.responsibilityReferencePolicy === 'bound-v1');
+    const toolGuidancePolicy = atomicFollowup &&
+      (parent ? this.contract(parent.id).toolGuidancePolicy === 'capability-v1'
+        : origin ? origin.toolGuidancePolicy === 'capability-v1' : true) &&
+      (!origin || origin.toolGuidancePolicy === 'capability-v1') ? 'capability-v1' as const : undefined;
+    const reportContinuationPolicy = toolGuidancePolicy &&
+      (parent ? this.contract(parent.id).reportContinuationPolicy === 'same-child-v1'
+        : origin ? origin.reportContinuationPolicy === 'same-child-v1' : true) &&
+      (!origin || origin.reportContinuationPolicy === 'same-child-v1') ? 'same-child-v1' as const : undefined;
+    const inheritedWaitPolicy = parent ? this.contract(parent.id).waitPresentationPolicy
+      : origin ? origin.waitPresentationPolicy : 'explicit-v2';
+    const waitPresentationPolicy = atomicFollowup &&
+      (inheritedWaitPolicy === 'explicit-v1' || inheritedWaitPolicy === 'explicit-v2') &&
+      (!origin || origin.waitPresentationPolicy === inheritedWaitPolicy) ? inheritedWaitPolicy : undefined;
+    const responsibilityGuard = input.responsibilityGuard ?? (atomicFollowup ? (parent ? this.contract(parent.id).responsibilityGuard : origin?.responsibilityGuard) : undefined);
+    if (responsibilityGuard && (!atomicFollowup || input.visibility || input.publicStatement || input.excerptRefs?.length ||
+      input.crossRef || input.actionRef || roomRuleTurn || externalScope))
+      throw new AppError(400,'本条委托的专用范围不支持责任保障，尚未发送。','responsibility_guard_scope');
+    const actionCustodyPolicy = toolGuidancePolicy &&
+      (parent ? this.contract(parent.id).actionCustodyPolicy === 'exact-action-v1'
+        : origin ? origin.actionCustodyPolicy === 'exact-action-v1' : true) &&
+      (!origin || origin.actionCustodyPolicy === 'exact-action-v1') ? 'exact-action-v1' as const : undefined;
+    const verificationPolicy = toolGuidancePolicy && (parent ? this.contract(parent.id).verificationPolicy==='verification-v1' : origin ? origin.verificationPolicy==='verification-v1' : true) && (!origin || origin.verificationPolicy==='verification-v1') ? 'verification-v1' as const : undefined;
+    // Only newly admitted root sources use trusted rollout. Legacy sources and their derived work keep the exact original contract.
+    const inheritedExecutionClosePolicy=parent?this.contract(parent.id).executionClosePolicy:origin?origin.executionClosePolicy:(requestedExecutionClosePolicy??this.options.executionClosePolicy);
+    const executionClosePolicy=inheritedExecutionClosePolicy==='drain-v1'&&(!origin||origin.executionClosePolicy==='drain-v1')?'drain-v1' as const:undefined;
+    // The policy follows the issuing contract and the original assignment across retries and returns.
+    const progressPolicy = instanceBound && conversation.collaborationMode === 'continuous' &&
+      (!parent || this.contract(parent.id).progressPolicy === 'adaptive-v1') &&
+      (!origin || origin.progressPolicy === 'adaptive-v1') &&
+      (parent || origin || input.kind === 'user') ? 'adaptive-v1' as const : undefined;
+    const source: SourceWork = { ...sourceInput, ...(progressPolicy && {progressPolicy}), ...(verificationPolicy && {verificationPolicy}), ...(executionClosePolicy && {executionClosePolicy}), ...(actionCustodyPolicy && {actionCustodyPolicy}), ...(reportContinuationPolicy && {reportContinuationPolicy}), ...(toolGuidancePolicy && {toolGuidancePolicy}), ...(responsibilityGuard && {responsibilityGuard}), ...(waitPresentationPolicy && {waitPresentationPolicy}), ...(explicitOutcomeReview && {reportOutcomeReviewPolicy:'explicit-v1' as const}), ...(boundReferences && {responsibilityReferencePolicy:'bound-v1' as const}), ...(atomicFollowup && {followupPolicy:'atomic-followup-v1' as const}), ...(ownerReviewsReports && {reportAcceptancePolicy:'owner-review-v1' as const}), ...(collectForOwner && {collectionOwnerPolicy:'same-execution-v1' as const}), ...(finalText && {finalTextPolicy:'registered-v1' as const}), ...(grounded && {deliveryEvidencePolicy:'source-grounded-v1' as const}), ...(externalScope && {externalScope}), ...(roomRuleTurn && {roomRuleTurn}), ...(packageReplyReceipt && {packageReplyReceipt:true as const}), ...(coordinate && {coordinationPolicy:'decision-material-v1' as const}), handoffPolicy, ...(personal && { memberContextPolicy: 'member-context-v1' as const, ...((!parent || this.visibility.primary(parent.id).expressionPolicy || statementSlot) && {expressionPolicy:'invitation-v1' as const}) }), ...(continuation && {continuationPolicy: 'durable-v1' as const}), ...(instanceBound && {roomPolicy: 'instance-v1' as const}), id: input.id ?? id(), requestedTargets: [...new Set(input.requestedTargets)], bindingState: input.bindingState ?? 'bound', revision: 1, sequence, createdAt: now(), enqueuedAt: new Date(Math.max(Date.now(), ...this.rows<SourceWork>('cc_sources').slice(-1).map(s => Date.parse(s.enqueuedAt ?? s.createdAt) + 1))).toISOString(), priority: 'normal', orderRevision: 1 };
     this.db.prepare('INSERT INTO cc_sources VALUES(?,?,?,?)').run(source.id, source.conversationId, sequence, JSON.stringify(source));
     for (const memberId of source.requestedTargets) {
       const enabled = this.get<Member>('cc_members', memberId).enabled;
@@ -627,7 +751,7 @@ export class CollaborationStore {
     const conversation = this.get<Conversation>('cc_conversations', conversationId);
     const sources = this.rows<SourceWork>('cc_sources', 'WHERE conversation_id=? ORDER BY sequence', [conversationId]);
     const sourcesIds = new Set(sources.map(s => s.id)); const invocations = this.invocations(conversationId); const invocationIds = new Set(invocations.map(i => i.id));
-    return { conversation, obligations: this.obligations.list(conversationId), projectExports: this.projectExports.list(conversationId), projectIntents: this.projects.pending(conversationId), ...this.cross.detail(conversationId), ...this.actions.detail(conversationId), ...this.memory.detail(conversationId), readCursor: this.visibility.readCursor(conversationId), attachments: this.workbench.attachments(conversationId), ...this.artifacts.detail(conversationId), ...this.cooperation.detail(conversationId), interactions: this.interactions.list(conversationId), messages: this.rows<ConversationMessage>('cc_messages', 'WHERE conversation_id=? ORDER BY rowid', [conversationId]), sources,
+    return { conversation, workspaceChangeBlock:this.options.workspaceChangeBlock?.(conversationId), obligations: this.obligations.list(conversationId), projectExports: this.projectExports.list(conversationId), projectIntents: this.projects.pending(conversationId), ...this.cross.detail(conversationId), ...this.actions.detail(conversationId), ...this.memory.detail(conversationId), readCursor: this.visibility.readCursor(conversationId), attachments: this.workbench.attachments(conversationId), ...this.artifacts.detail(conversationId), ...this.cooperation.detail(conversationId), interactions: this.interactions.list(conversationId), messages: this.rows<ConversationMessage>('cc_messages', 'WHERE conversation_id=? ORDER BY rowid', [conversationId]), sources,
       deliveries: this.rows<Delivery>('cc_deliveries', 'ORDER BY rowid').filter(d => sourcesIds.has(d.sourceId)), batches: this.rows<DispatchBatch>('cc_batches', 'ORDER BY rowid').filter(b => sourcesIds.has(b.sourceId)), invocations,
       responses: this.rows<CollaborationResponse>('cc_responses', 'WHERE conversation_id=? ORDER BY rowid', [conversationId]), consumptions: this.rows<Consumption>('cc_consumptions', 'ORDER BY rowid').filter(c => sourcesIds.has(c.sourceId)),
       evidence: this.rows<AcceptanceEvidence>('cc_evidence', 'ORDER BY rowid').filter(e => invocationIds.has(e.invocationId)), events: this.events(0, conversationId),
@@ -672,10 +796,28 @@ export class CollaborationStore {
       verify();
       this.recordEvidence(id,{kind:'tool',detail:{...detail,state:'succeeded',text,resultDigest:textDigest(text)}});
       return {source:reader.label,text};
-    } catch {
+    } catch (error) {
       this.recordEvidence(id,{kind:'tool',detail:{...detail,state:'failed'}});
+      if (contract.progressPolicy && error instanceof McpFailure && clients.redactSecrets(error.message)===error.message && redact(error.message)===error.message) {
+        verify();
+        throw error;
+      }
       throw new AppError(409,'资料查询未完成，请确认授权与服务状态后重试。');
     }
+  }
+  progressUpdate(invocationId: string, args: Record<string,unknown>, callId: string) {
+    return this.tx(()=>{
+      const run=this.invocation(invocationId), contract=this.contract(invocationId);
+      this.visibility.assertTool(invocationId,'work_progress');
+      if (!canReportProgress({...contract, memberContextMode:runtimeMemberContextMode(contract.memberContext)}) ||
+          run.status!=='running' || run.acceptance!=='accepted' || run.cancelRevision)
+        throw new AppError(403,'当前执行无法提交工作进展。');
+      if (Object.keys(args).length!==1 || typeof args.message!=='string' || !args.message.trim() || Array.from(args.message).length>400)
+        throw new AppError(400,'进展须为 1 至 400 个字符。');
+      const message=args.message.trim();
+      const {replayed}=this.command('progress:'+invocationId+':'+callId, {message}, ()=>({recorded:true}));
+      return {message,replayed};
+    });
   }
   bindToolCall(invocationId: string, name: string, args: Record<string, unknown>, callId: string): void {
     checkText(callId, 'tool call identity', 200);
@@ -705,13 +847,20 @@ export class CollaborationStore {
   }
   /** Reads and claims synchronously under the same write lock: there is no async resolver snapshot. */
   admitNext(): Admission | undefined {
-    return this.tx(() => {
+    const nested=!!this.emitted;
+    try { return this.tx(() => {
       this.tasks.reconcile(); this.obligations.reconcile(); this.cross.sweep(); this.actions.reconcile(); this.artifacts.sweep(); this.interactions.sweep(); this.cooperation.reconcileDeliveries();
       for (const conversation of this.list().filter(c => !c.deletedAt).reverse()) {
         const detail = this.detail(conversation.id); const busy = new Set(detail.invocations.filter(i => this.busy(i)).map(i => i.memberId)); const held = new Set<string>();
         for (const source of this.cooperation.sources(conversation.id)) {
           if (source.withdrawnAt) continue;
-          if (source.bindingState === 'unresolved') { if (busy.size || !this.cooperation.resolveUnbound(source)) break; return this.admitNext(); }
+          if (source.bindingState === 'unresolved') {
+            if (busy.size || !this.cooperation.resolveUnbound(source)) break;
+            // Commit the routed delivery first: a later guard failure must leave a
+            // concrete held item, rather than roll routing back and retry forever.
+            if (source.responsibilityGuard) return;
+            return this.admitNext();
+          }
           const outstanding = detail.deliveries.filter(d => d.sourceId === source.id && ['pending', 'held'].includes(d.status)); if (!outstanding.length) continue;
           const preparation=source.publicStatement && source.expressionPolicy ? this.factors.preparationState(source.id) : undefined;
           if(preparation===0)continue;
@@ -764,6 +913,8 @@ export class CollaborationStore {
             this.tasks.bindAdmission(source, invocation); this.obligations.bindAdmission(source,invocation); this.actions.bind(source, invocation);
             const contract = this.makeContract(invocation, batch); invocation.contractId = contract.id;
             this.db.prepare('INSERT INTO cc_contracts VALUES(?,?,?)').run(contract.id, invocation.id, JSON.stringify(contract)); this.put('cc_invocations', invocation);
+            try { this.obligations.seedGuardedRoot(source,invocation); }
+            catch (error) { throw new GuardAdmissionFailure(source.id,error); }
             invocations.push(invocation);
           }
           this.event(conversation.id, 'batch.admitted', { batchId: batch.id, sourceId: source.id, mode: batch.mode, targets: batch.targets, invocationIds: invocations.map(i => i.id) });
@@ -771,7 +922,22 @@ export class CollaborationStore {
         }
       }
       return undefined;
-    });
+    }); } catch (error) {
+      if (nested || !(error instanceof GuardAdmissionFailure)) throw error;
+      // The failed admission was rolled back, including every task/root/consumption.
+      // Hold the original request in a new transaction instead of repeatedly launching it.
+      return this.tx(() => {
+        const source=this.get<SourceWork>('cc_sources',error.sourceId);
+        const reason=error.message+(error.cause instanceof AppError ? ' '+error.cause.message : ' 登记事务失败。');
+        for (const d of this.rows<Delivery>('cc_deliveries','WHERE source_id=?',[source.id])) {
+          if (d.status!=='pending') continue;
+          d.status='held';d.holdReason=reason;d.revision++;this.saveDelivery(d);
+        }
+        this.cooperation.changed(source.conversationId);
+        this.event(source.conversationId,'responsibility.guard_failed',{sourceId:source.id,reason});
+        return undefined;
+      });
+    }
   }
   nativeSessions(conversationId: string): NativeSessionBinding[] { return this.rows('cc_native_sessions', 'WHERE conversation_id=? ORDER BY rowid', [conversationId]); }
   private packageReadsVisible(conversationId: string, bindingId: string): boolean {
@@ -854,7 +1020,7 @@ export class CollaborationStore {
     if (prior.memberSnapshot.carrier !== current.memberSnapshot.carrier) reasons.push('承载变化');
     if (prior.memberSnapshot.model !== current.memberSnapshot.model) reasons.push('模型变化');
     if (prior.memberSnapshot.instructions !== current.memberSnapshot.instructions) reasons.push('成员职责变化');
-    if (prior.mayProposeProject !== current.mayProposeProject || prior.projectWork !== current.projectWork || prior.workspaceGrant?.revision !== current.workspaceGrant?.revision || prior.toolPolicyVersion !== current.toolPolicyVersion) reasons.push('工具权限变化');
+    if (prior.mayProposeProject !== current.mayProposeProject || prior.projectWork !== current.projectWork || prior.projectAccessMode !== current.projectAccessMode || prior.workspaceGrant?.revision !== current.workspaceGrant?.revision || prior.toolPolicyVersion !== current.toolPolicyVersion) reasons.push('工具权限变化');
     if (prior.workspaceScope !== current.workspaceScope) reasons.push('工作目录变化');
     if (prior.adapterCapabilityVersion !== current.adapterCapabilityVersion) reasons.push('适配策略变化');
     const oldIdentity = this.invocation(previous.lastInvocationId).sessionPlan?.identity;
@@ -941,6 +1107,15 @@ export class CollaborationStore {
       this.event(i.conversationId, 'invocation.dispatch_started', { invocationId }); return i;
     });
   }
+  /** Internal Engine hooks; never exposed as member tools or user HTTP mutations. */
+  openExecutionClose(invocationId:string,identity:ExecutionCloseIdentity) {return this.executionCloses.open(invocationId,identity);}
+  recordExecutionManagedJob(invocationId:string,receipt:ManagedJobOwnerReceipt,resourceId:string) {this.executionCloses.recordManagedJob(invocationId,receipt,resourceId);}
+  recordExecutionCloseEvent(invocationId:string,event:ExecutionLifecycleEvent) {this.executionCloses.record(invocationId,event);}
+  commitExecutionClose(invocationId:string,receipt:ExecutionCloseReceipt):ExecutionReleasePermit {return this.executionCloses.commit(invocationId,receipt);}
+  recordExecutionLeaseReleased(invocationId:string,permit:ExecutionReleasePermit,confirmed:boolean) {this.executionCloses.release(invocationId,permit,confirmed);}
+  failureEvidence(id:string): AcceptanceEvidence[] {
+    return this.rows<AcceptanceEvidence>('cc_evidence', "WHERE invocation_id=? AND json_extract(value,'$.detail.observation')='execution_failure' ORDER BY rowid", [id]);
+  }
   recordEvidence(invocationId: string, event: RuntimeEvent): void {
     this.tx(() => {
       const i = this.invocation(invocationId);
@@ -955,7 +1130,7 @@ export class CollaborationStore {
       this.db.prepare('INSERT INTO cc_evidence VALUES(?,?,?)').run(evidence.id, invocationId, JSON.stringify(evidence));
       if (event.kind === 'accepted') i.acceptance = 'accepted';
       if (event.kind === 'not_accepted' && i.acceptance !== 'accepted') i.acceptance = 'not_accepted';
-      if ((event.kind === 'process_exit' || event.kind === 'transport_settled') && event.detail.confirmed === true) i.teardown = 'confirmed';
+      if (frozen.executionClosePolicy!=='drain-v1' && (event.kind === 'process_exit' || event.kind === 'transport_settled') && event.detail.confirmed === true) i.teardown = 'confirmed';
       if (event.kind === 'session') { if (typeof event.detail.nativeSessionId === 'string') i.nativeSessionId = event.detail.nativeSessionId; if (typeof event.detail.nativeTurnId === 'string') i.nativeTurnId = event.detail.nativeTurnId; if (event.detail.continuity === 'fresh' || event.detail.continuity === 'resumed') i.continuity = event.detail.continuity; }
       if (event.kind === 'usage') i.usage = nativeUsage(event.detail) ?? i.usage;
       this.applySessionEvent(i, evidence);
@@ -964,12 +1139,15 @@ export class CollaborationStore {
       this.tasks.onInvocationChanged(i);
     });
   }
-  requestCollaboration(invocationId: string, callId: string, input: { targets: string[]; content: string; publicStatement?: boolean; statementTo?:string[]; projectReview?: unknown; delivery?: ObligationDelegation }, maxDepth = 8): { sourceId: string; targets: string[]; replayed: boolean } {
+  requestCollaboration(invocationId: string, callId: string, input: { targets: string[]; content: string; publicStatement?: boolean; statementTo?:string[]; projectReview?: unknown; delivery?: ObligationDelegationInput }, maxDepth = 8): { sourceId: string; targets: string[]; replayed: boolean; actionId?: string; obligationId?: string; childId?: string; state?: 'queued' } {
     checkText(callId, 'callId', 200); checkText(input.content, 'content'); this.visibility.assertTool(invocationId, 'collaboration_request');
     return this.tx(() => {
       const i = this.invocation(invocationId);
       const result = this.command(`tool:${invocationId}:${callId}`, input, () => {
         if (i.status !== 'running') throw new AppError(409, 'Callback belongs to an inactive invocation.', 'stale_callback');
+        const atomic = this.contract(i.id).followupPolicy === 'atomic-followup-v1';
+        if (atomic && !input.publicStatement && input.delivery === undefined)
+          throw new AppError(400, '协作工作需要 delivery 验收约定；首次委托请在其中填写 goal，无需先登记责任。', 'followup_contract_required');
         if (input.publicStatement !== undefined && typeof input.publicStatement !== 'boolean') throw new AppError(400, '发言邀请参数无效。');
         const audience=input.statementTo===undefined ? undefined : this.visibility.audience(i.conversationId,input.statementTo);
         if(audience && (!input.publicStatement || !audience.memberIds.includes(i.memberId) || !audience.memberIds.includes(input.targets?.[0]!)))throw new AppError(400,'限定发言的受众须包含发言者与邀请者。');
@@ -989,7 +1167,10 @@ export class CollaborationStore {
         let projectReview: SourceWork['projectReview'];
         if (input.projectReview !== undefined) {
           const contract = this.contract(i.id);
-          if (i.acceptance !== 'accepted' || !contract.mayRequestProjectReview || !contract.projectWork || !contract.workspaceGrant || contract.visibility || contract.toolPolicyVersion!=='cross-action-v1') throw new AppError(403,'只有已授权的公开项目执行能发起项目文件评审。');
+          if (i.acceptance !== 'accepted' || !contract.mayRequestProjectReview || !contract.projectWork || !contract.workspaceGrant || contract.visibility || contract.toolPolicyVersion!=='cross-action-v1') {
+            if (contract.toolGuidancePolicy === 'capability-v1') throw safeToolDiagnostic('project_review_unavailable',403);
+            throw new AppError(403,'只有已授权的公开项目执行能发起项目文件评审。');
+          }
           this.validateContract(contract);
           this.visibility.validateInvocation(i.id);
           const paths = reviewPaths(input.projectReview);
@@ -1009,9 +1190,12 @@ export class CollaborationStore {
         }
         const target = this.addSource({ conversationId: i.conversationId, kind: 'a2a', ...(input.publicStatement && { publicStatement: true }), ...(audience && {visibility:audience}), content: input.content, requestedTargets: input.targets, parentInvocationId: i.id, authorMemberId: i.memberId, depth: source.depth + 1, ...(projectReview ? {projectReview} : {}) });
         if(audience && input.publicStatement && source.kind==='user')this.obligations.waitForStatement(i.id,target.id);
-        if (input.delivery!==undefined) this.obligations.bindDelegation(i.id,target,input.delivery);
+        const child = input.delivery === undefined ? undefined : atomic
+          ? this.obligations.bindAtomicDelegation(i.id, target, input.delivery, callId)
+          : this.obligations.bindDelegation(i.id, target, input.delivery as ObligationDelegation);
         this.addMessage({ conversationId: i.conversationId, author: 'member', memberId: i.memberId, sourceId: target.id, content: input.content });
-        return { sourceId: target.id, targets: target.requestedTargets };
+        return { sourceId: target.id, targets: target.requestedTargets,
+          ...(atomic && child && {actionId:target.id,obligationId:child.parentId!,childId:child.id,state:'queued' as const}) };
       }); return { ...result.result, replayed: result.replayed };
     });
   }
@@ -1142,7 +1326,7 @@ export class CollaborationStore {
             // identifiers, tool arguments, observations or reply bodies enter it.
             const next=this.addSource({conversationId:i.conversationId,kind:'job_result',requestedTargets:[i.memberId],
               parentInvocationId:inviter.id,authorMemberId:i.memberId,depth:original.depth+1,coordinationOriginSourceId:original.id,
-              ...(original.projectWork && {projectWork:true,projectGrantRevision:original.projectGrantRevision}),
+              ...(original.projectWork && {projectWork:true,projectGrantRevision:original.projectGrantRevision,...(original.projectAccessMode && {projectAccessMode:original.projectAccessMode})}),
               content:'继续原来的公开委托。仅根据本轮公开材料处理并汇报。\n'+original.content});
             this.db.prepare('UPDATE cc_statement_returns SET continuation=? WHERE callback=?').run(next.id,source.id);
             if(wait)this.obligations.settleStatementWait(wait,next);
@@ -1168,17 +1352,22 @@ export class CollaborationStore {
       }
       if (terminal.has(i.status) || i.status === 'cancel_requested') return;
       i.status = 'cancel_requested'; i.cancelRevision = (i.cancelRevision ?? 0) + 1; i.interruptionCause = 'user_cancel';
-      if (!i.dispatchStarted) i.teardown = 'confirmed'; this.saveInvocation(i);
+      if (!i.dispatchStarted && !i.executionClose) i.teardown = 'confirmed'; this.saveInvocation(i);
       const r = this.response(i.responseId); r.status = i.status; this.put('cc_responses', r);
       this.event(i.conversationId, 'invocation.cancel_requested', { invocationId });
-      if (!i.dispatchStarted) this.finish(i.id, 'cancelled', '用户取消了尚未开始的执行。');
+      // A prepared invocation may already own identity/preparation children. Its bound
+      // close coordinator must observe those exits before presenting a terminal cancel.
+      if (!i.dispatchStarted && !i.executionClose) this.finish(i.id, 'cancelled', '用户取消了尚未开始的执行。');
     });
   }
   recover(): void {
     this.tx(() => {
       for (const i of this.invocations()) {
         if (terminal.has(i.status)) continue;
-        if (i.status === 'prepared' && !i.dispatchStarted) continue; // Safe to start this exact persisted invocation.
+        // A persisted close domain can already own identity or preparation children,
+        // even before the model dispatch boundary. Only an untouched prepared
+        // invocation can start after restart; keep the original domain for inspection.
+        if (i.status === 'prepared' && !i.dispatchStarted && !i.executionClose) continue;
         i.interruptionCause = (i.cancelRevision ?? 0) > 0 ? 'user_cancel' : 'service_restart'; this.saveInvocation(i);
         this.finish(i.id, i.status === 'cancel_requested' && i.teardown === 'confirmed' ? 'cancelled' : 'interrupted', '服务重启，原执行结果待核查；不会自动重发。');
       }
@@ -1202,8 +1391,11 @@ export class CollaborationStore {
         if (observation.invocationId !== i.id || observation.carrier !== i.member.carrier || (i.nativeSessionId && observation.nativeSessionId && i.nativeSessionId !== observation.nativeSessionId) || (i.nativeTurnId && observation.nativeTurnId && i.nativeTurnId !== observation.nativeTurnId)) throw new AppError(409, '核查证据不属于此准确执行。', 'recovery_identity_conflict');
         if ((observation.result || observation.teardown === 'confirmed') && ((i.nativeSessionId && observation.nativeSessionId !== i.nativeSessionId) || (i.nativeTurnId && observation.nativeTurnId !== i.nativeTurnId))) throw new AppError(409, '终态核查缺少原执行的准确原生身份。', 'recovery_identity_conflict');
         const check: RecoveryCheck = { id: id(), invocationId, requestId: input.requestId, expectedInvocationRevision: input.expectedInvocationRevision, expectedCancelRevision: input.expectedCancelRevision, expectedInputRevision: input.expectedInputRevision, resolution: 'unresolved', reason: observation.reason, observation, createdAt: now() };
-        const persistedClosed = i.teardown === 'confirmed';
-        const confirmedClosed = persistedClosed || (observation.teardown === 'confirmed' && observation.state === 'settled');
+        const durableClose=this.contract(i.id).executionClosePolicy==='drain-v1';
+        // Native exit inspection is a local observation, never authority to release host work.
+        const persistedClosed = durableClose ? this.executionCloses.isReleased(i.id) : i.teardown === 'confirmed';
+        const confirmedClosed = persistedClosed || (!durableClose && observation.teardown === 'confirmed' && observation.state === 'settled');
+        if(durableClose && !persistedClosed)check.reason='局部执行退出不能替代完整收尾回执；仍保留保护占用，不自动重发。';
         if (terminal.has(i.status) && i.status !== 'interrupted' && persistedClosed) {
           check.resolution = 'already_settled'; check.reason = '执行已有终态；核查不覆盖既有结果。';
         } else if (observation.state === 'running') {
@@ -1213,7 +1405,7 @@ export class CollaborationStore {
             for (const event of observation.evidence.filter(e => ['session', 'accepted', 'not_accepted', 'process_exit', 'transport_settled'].includes(e.kind))) this.recordEvidence(i.id, event);
             i = this.invocation(i.id);
             // A normalized inspection from the server adapter is evidence; the HTTP body never supplies it.
-            i.teardown = 'confirmed'; if (observation.acceptance !== 'unknown' && i.acceptance !== 'accepted') i.acceptance = observation.acceptance;
+            if(!durableClose||persistedClosed)i.teardown = 'confirmed'; if (observation.acceptance !== 'unknown' && i.acceptance !== 'accepted') i.acceptance = observation.acceptance;
             this.saveInvocation(i);
           }
           if (!terminal.has(i.status) && observation.state === 'settled' && observation.teardown === 'confirmed') {
@@ -1319,7 +1511,7 @@ export class CollaborationStore {
       const batch = this.get<DispatchBatch>('cc_batches', i.batchId); const source = this.get<SourceWork>('cc_sources', batch.sourceId);
       if (source.revision !== c.sourceRevision || hash(source.content) !== c.sourceDigest) throw new AppError(409, '来源已变化，不能使用旧执行的输入。', 'inputs_changed');
       const response = this.response(i.responseId); const legacy = c.contextPolicyVersion === 'legacy-history-40-v1';
-      const build = (additionalSources: SourceWork[]) => assembleContext({ invocation: i, memberContext: c.memberContext, roomRuleTurn:c.roomRuleTurn, externalScope:c.externalScope, coordinationPolicy:c.coordinationPolicy, collectionOwnerPolicy:c.collectionOwnerPolicy, reportAcceptancePolicy:c.reportAcceptancePolicy,deliveryEvidencePolicy:c.deliveryEvidencePolicy, finalTextPolicy:c.finalTextPolicy, itemEvidenceField:c.itemEvidenceField, itemNames:c.itemNames, packageReplyReceipt:c.packageReplyReceipt, obligationPolicy:c.obligationPolicy, continuationPolicy:c.continuationPolicy, handoffPolicy:c.handoffPolicy, webResearch:c.webResearch,projectBrowser:c.projectBrowser,gitDelivery:c.gitDelivery,projectWork: c.projectWork, mayRunProjectNpmTest:c.mayRunProjectNpmTest, projectNpmChecks:c.projectNpmChecks, mayExportProjectFile:c.mayExportProjectFile, mayRequestProjectReview:c.mayRequestProjectReview, reviewOrigin: c.projectReview && this.projectReviews.originalRequest(i.conversationId,c.projectReview), crossPolicy: c.toolPolicyVersion === 'cross-action-v1', memorySnapshot: c.memorySnapshot, visibility: c.visibility, taskSnapshot: c.taskSnapshot, taskPolicy: ['bounded-public-context-tasks-v2', 'bounded-public-context-artifacts-v3', 'bounded-public-context-cooperation-v4', 'bounded-visible-context-v5'].includes(c.contextPolicyVersion), artifactPolicy: ['managed-artifacts-v1', 'cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(c.toolPolicyVersion), cooperationPolicy: ['cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(c.toolPolicyVersion ?? ''), additionalSources, additionalCallers: additionalSources.filter(s => s.parentInvocationId).map(s => this.invocation(s.parentInvocationId!)), reviewSnapshot: c.reviewSnapshot, source: { ...source, content: this.factors.preparationContent(source) ?? this.visibility.sourceContent(source) }, batch: { ...batch, historyCutoff: c.historyCutoff }, roster: c.roster,
+      const build = (additionalSources: SourceWork[]) => assembleContext({ invocation: i, progressPolicy:c.progressPolicy, verificationPolicy:c.verificationPolicy, actionCustodyPolicy:c.actionCustodyPolicy, reportContinuationPolicy:c.reportContinuationPolicy, toolGuidancePolicy:c.toolGuidancePolicy, toolPolicyVersion:c.toolPolicyVersion, mayProposeProject:c.mayProposeProject, projectPreview:c.projectPreview, workspaceGrant:c.workspaceGrant, responsibilityGuard:c.responsibilityGuard, memberContext: c.memberContext, roomRuleTurn:c.roomRuleTurn, externalScope:c.externalScope, coordinationPolicy:c.coordinationPolicy, collectionOwnerPolicy:c.collectionOwnerPolicy, followupPolicy:c.followupPolicy,reportOutcomeReviewPolicy:c.reportOutcomeReviewPolicy,responsibilityReferencePolicy:c.responsibilityReferencePolicy,waitPresentationPolicy:c.waitPresentationPolicy,reportAcceptancePolicy:c.reportAcceptancePolicy,deliveryEvidencePolicy:c.deliveryEvidencePolicy, finalTextPolicy:c.finalTextPolicy, itemEvidenceField:c.itemEvidenceField, itemNames:c.itemNames, packageReplyReceipt:c.packageReplyReceipt, obligationPolicy:c.obligationPolicy, continuationPolicy:c.continuationPolicy, handoffPolicy:c.handoffPolicy, webResearch:c.webResearch,projectBrowser:c.projectBrowser,gitDelivery:c.gitDelivery,projectWork: c.projectWork, mayRunProjectNpmTest:c.mayRunProjectNpmTest, projectNpmChecks:c.projectNpmChecks, mayExportProjectFile:c.mayExportProjectFile, mayRequestProjectReview:c.mayRequestProjectReview, reviewOrigin: c.projectReview && this.projectReviews.originalRequest(i.conversationId,c.projectReview), crossPolicy: c.toolPolicyVersion === 'cross-action-v1', memorySnapshot: c.memorySnapshot, visibility: c.visibility, taskSnapshot: c.taskSnapshot, taskPolicy: ['bounded-public-context-tasks-v2', 'bounded-public-context-artifacts-v3', 'bounded-public-context-cooperation-v4', 'bounded-visible-context-v5'].includes(c.contextPolicyVersion), artifactPolicy: ['managed-artifacts-v1', 'cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(c.toolPolicyVersion), cooperationPolicy: ['cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(c.toolPolicyVersion ?? ''), additionalSources, additionalCallers: additionalSources.filter(s => s.parentInvocationId).map(s => this.invocation(s.parentInvocationId!)), reviewSnapshot: c.reviewSnapshot, source: { ...source, content: this.obligations.verificationInput(invocationId, this.factors.preparationContent(source) ?? this.visibility.sourceContent(source)) }, batch: { ...batch, historyCutoff: c.historyCutoff }, roster: c.roster,
         history: (c.historySnapshot ?? []).map(m => ({ ...m, sequence: m.sequence! })), historySourceSnapshots: c.historySourceSnapshots,
         ...(source.parentInvocationId ? { caller: this.invocation(source.parentInvocationId) } : {}) });
       let assembly = legacy ? undefined : build([]);
@@ -1369,5 +1561,5 @@ export class CollaborationStore {
       ...ref, base64: this.workbench.imageBytes(this.workbench.attachment(ref.attachmentId)).toString('base64'),
     }));
   }
-  prompt(invocationId: string): string { return (this.input(invocationId) ?? this.prepareInput(invocationId)).prompt; }
+  prompt(invocationId: string): string { this.obligations.validateVerificationInput(invocationId); return (this.input(invocationId) ?? this.prepareInput(invocationId)).prompt; }
 }

@@ -1,7 +1,5 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const exec=promisify(execFile);
+import {runHostProbe,type HostProbeScope} from './host-probe.js';
+import {RuntimeOutcomeUnknown} from './runtime-common.js';
 /** Honor an explicitly enabled macOS static loopback proxy for the host CLI only.
  * Keep operator-provided proxy variables, and never guess an address or use a PAC URL. */
 export function applySystemProxy(env:NodeJS.ProcessEnv, settings:string):NodeJS.ProcessEnv {
@@ -22,10 +20,10 @@ export function applySystemProxy(env:NodeJS.ProcessEnv, settings:string):NodeJS.
   }
   return result;
 }
-export async function officialProjectNetworkEnv(env:NodeJS.ProcessEnv):Promise<NodeJS.ProcessEnv> {
+export async function officialProjectNetworkEnv(env:NodeJS.ProcessEnv,scope:HostProbeScope={}):Promise<NodeJS.ProcessEnv> {
   if (process.platform!=='darwin') return env;
   try {
-    const {stdout}=await exec('/usr/sbin/scutil',['--proxy'],{cwd:'/',env:{PATH:'/usr/bin:/bin'},timeout:2000,maxBuffer:16384});
+    const {stdout}=await runHostProbe('/usr/sbin/scutil',['--proxy'],{cwd:'/',env:{PATH:'/usr/bin:/bin'},timeout:2000,maxBuffer:16384},scope);
     return applySystemProxy(env,stdout);
-  } catch { return env; }
+  } catch (error) { if(error instanceof RuntimeOutcomeUnknown)throw error;scope.signal?.throwIfAborted();return env; }
 }

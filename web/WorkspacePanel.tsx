@@ -13,7 +13,7 @@ export type OpenWorkspaceTarget = (target: WorkspaceTarget, options?: { origin?:
 export type WorkspaceRenderContext = { detail: ConversationDetail; target: WorkspaceTarget; active: boolean; memoryFocus: number; openTarget: OpenWorkspaceTarget; revealMessage: (id: string) => void };
 type WorkItem = { target: WorkspaceTarget; title: string; description: string; icon: string };
 const isRunning = (status: string) => ['prepared', 'running', 'cancel_requested'].includes(status);
-const statusNames: Record<string, string> = { prepared: '准备中', running: '运行中', cancel_requested: '等待停止', succeeded: '执行成功', failed: '失败', interrupted: '已中断', cancelled: '已取消' };
+const statusNames: Record<string, string> = { prepared: '准备中', running: '运行中', cancel_requested: '等待停止', succeeded: '执行完成', failed: '失败', interrupted: '已中断', cancelled: '已取消' };
 
 export function workspaceAttentionItems(detail: ConversationDetail): WorkItem[] {
   const conversationId = detail.conversation.id, base = { conversationId };

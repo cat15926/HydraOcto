@@ -67,19 +67,27 @@ test('invalid original configuration, unknown runner, unsafe roots and aborted r
   assert.equal(canManageProjectRoot(vm,await grant(root)),false);
   await assert.rejects(acquireProjectVm(vm,old,AbortSignal.abort()));
   await assert.rejects(acquireProjectVm(vm,{...old,inode:old.inode+1},signal));
-  await writeFile(join(instanceDir,'busy'),'1');
-  await assert.rejects(acquireProjectVm(vm,next,signal));
-  await rm(join(instanceDir,'busy'));
   await writeFile(yaml,JSON.stringify({...config,mounts:[...config.mounts,{location:root}]}));
   await assert.rejects(acquireProjectVm(vm,next,signal),/挂载/);
   await writeFile(yaml,JSON.stringify({...config,portForwards:[{...config.portForwards[0],guestIPMustBeZero:true}]}));
   await assert.rejects(acquireProjectVm(vm,next,signal),/转发/);
   assert.ok(!(await readFile(join(instanceDir,'test-log'),'utf8')).split('\n').includes('stop'));
 });
+test('failed remote preparation retains protection even before any mount switch',async t=>{
+  const {vm,next,instanceDir,signal}=await host(t);
+  await writeFile(join(instanceDir,'busy'),'1');
+  const settlements:string[]=[];
+  await assert.rejects(acquireProjectVm(vm,next,signal,[],undefined,state=>settlements.push(state)),/退出尚未确认/);
+  assert.deepEqual(settlements,['unknown']);
+  await assert.rejects(acquireProjectVm(vm,next,signal),/正在使用或上次退出待核查/);
+  assert.ok(!(await readFile(join(instanceDir,'test-log'),'utf8')).split('\n').includes('stop'));
+});
 test('failed restart leaves a durable unavailable lease and no fabricated new mount identity',async t=>{
   const {vm,next,signal,instanceDir}=await host(t);
   await writeFile(join(instanceDir,'fail-start'),'1');
-  await assert.rejects(acquireProjectVm(vm,next,signal));
+  const settlements:string[]=[];
+  await assert.rejects(acquireProjectVm(vm,next,signal,[],undefined,state=>settlements.push(state)));
+  assert.deepEqual(settlements,['unknown']);
   await assert.rejects(acquireProjectVm(vm,next,signal),/正在使用/);
   await assert.rejects(stat(join(vm.limaHome,'.multi-agent-fixture.json')),{code:'ENOENT'});
 });

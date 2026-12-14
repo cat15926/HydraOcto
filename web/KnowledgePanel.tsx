@@ -25,7 +25,10 @@ export function PrivateComposer({ members, selected, set, disabled }: { members:
     document.addEventListener('pointerdown', outside);
     return () => document.removeEventListener('pointerdown', outside);
   }, [open]);
-  return <div className="cc-private-composer" ref={root} onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) edit(null); }}
+  // Clicking label text briefly blurs the focused button to null before the
+  // browser activates its checkbox. Only an actual outside focus closes here;
+  // the pointer listener above already closes clicks outside the whole menu.
+  return <div className="cc-private-composer" ref={root} onBlur={e => { if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) edit(null); }}
     onKeyDown={e => { if (open && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } }}>
     <button type="button" ref={trigger} className="cc-audience-trigger" data-private={!!names.length} aria-expanded={open} aria-haspopup="dialog" aria-controls={open ? id : undefined}
       title={names.length ? '仅你和' + names.join('、') + '可见' : '本会话所有成员可见'} disabled={disabled} onClick={() => edit(open ? null : [...selected])}>

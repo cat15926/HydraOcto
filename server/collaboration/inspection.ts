@@ -4,6 +4,8 @@ import type { CollaborationRuntime, RuntimeEvent, RuntimeInspection, RuntimeInsp
 
 interface Observation {
   identity: string;
+  executionClosePolicy?: RuntimeInspectionRequest['executionClosePolicy'];
+  executionCloseIdentity?: RuntimeInspectionRequest['executionCloseIdentity'];
   workspace: string;
   finished: boolean;
   conflicted: boolean;
@@ -27,7 +29,7 @@ function identity(input: RuntimeInspectionRequest): string {
     if (value && typeof value === 'object') return '{' + Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(',') + '}';
     return JSON.stringify(value) ?? 'null';
   };
-  return createHash('sha256').update(canonical({ invocationId: input.invocationId, conversationId: input.conversationId, member: input.member, account: input.account })).digest('hex');
+  return createHash('sha256').update(canonical({ invocationId: input.invocationId, conversationId: input.conversationId, member: input.member, account: input.account, executionClosePolicy:input.executionClosePolicy, executionCloseIdentity:input.executionCloseIdentity })).digest('hex');
 }
 
 const detailFields = new Set(['nativeSessionId', 'nativeTurnId', 'nativeMessageId', 'clientUserMessageId', 'providerResponseId', 'resultId', 'requestedSessionId', 'continuity', 'resumeRequested', 'processStarted', 'transport', 'scope', 'confirmed', 'evidence', 'reason', 'code', 'signal', 'status', 'round', 'observation', 'protocol', 'content']);
@@ -49,6 +51,7 @@ export function withRuntimeInspection(base: CollaborationRuntime, options: { max
     }
   };
   return {
+    executionClosePolicy:base.executionClosePolicy,
     projectLoginGuidance:base.projectLoginGuidance?.bind(base),
     probe: () => base.probe(),
     inspectProjectDomain: base.inspectProjectDomain?.bind(base),
@@ -61,7 +64,7 @@ export function withRuntimeInspection(base: CollaborationRuntime, options: { max
     async invoke(input: RuntimeRequest) {
       // In-process retries must never silently create a second provider call.
       if (records.has(input.invocationId)) throw new Error('Invocation identity has already been observed; inspect its existing execution.');
-      const record: Observation = { identity: identity(input), workspace: resolve(input.cwd), finished: false, conflicted: false, hostStarted: false, exposed: false, acceptance: 'unknown', teardown: 'unknown', evidence: [] };
+      const record: Observation = { identity: identity({...input,executionCloseIdentity:input.executionLifecycle?.identity}), executionClosePolicy:input.executionClosePolicy, executionCloseIdentity:input.executionLifecycle?.identity, workspace: resolve(input.cwd), finished: false, conflicted: false, hostStarted: false, exposed: false, acceptance: 'unknown', teardown: 'unknown', evidence: [] };
       records.set(input.invocationId, record);
       const selectedSecret = input.account.apiKeyEnv ? process.env[input.account.apiKeyEnv] : undefined;
       const redact = (text: string) => selectedSecret ? text.split(selectedSecret).join('[redacted]') : text;
@@ -136,10 +139,11 @@ export function withRuntimeInspection(base: CollaborationRuntime, options: { max
       return structuredClone({ ...answer,
         ...(record.nativeSessionId ? { nativeSessionId: record.nativeSessionId } : {}),
         ...(record.nativeTurnId ? { nativeTurnId: record.nativeTurnId } : {}),
-        state: record.finished ? record.teardown === 'confirmed' ? 'settled' : 'unknown' : 'running',
-        acceptance: record.acceptance, teardown: record.teardown,
+        state: record.finished ? record.executionClosePolicy==='drain-v1' ? 'unknown' : record.teardown === 'confirmed' ? 'settled' : 'unknown' : 'running',
+        acceptance: record.acceptance, teardown: record.executionClosePolicy==='drain-v1'?'unknown':record.teardown,
+        ...(record.executionClosePolicy==='drain-v1'?{executionClose:{policy:'drain-v1' as const,identity:record.executionCloseIdentity,state:record.teardown==='confirmed'?'local_only' as const:'unknown' as const}}:{}),
         ...(result ? { result } : {}), evidence: record.evidence,
-        reason: !record.finished ? '本进程仍在观察该调用；本地调用运行中不等于供应商已接受。' : record.teardown !== 'confirmed' ? '调用已结束，但缺少准确的退出或请求终态证据；保留未知，不自动重发。' : result ? '已取得准确执行结果及退出/请求终态证据。' : record.resultTooLarge ? '执行结果超出本进程核查缓存上限；不能用截断正文恢复为完整成功。' : '已证明执行退出或请求结束，但没有可核验的执行结果。',
+        reason: !record.finished ? '本进程仍在观察该调用；本地调用运行中不等于供应商已接受。' : record.executionClosePolicy==='drain-v1' ? '本地承载观察不代表整轮在途工作已结清；完整收尾与租约释放须核对平台持久回执，不自动重发。' : record.teardown !== 'confirmed' ? '调用已结束，但缺少准确的退出或请求终态证据；保留未知，不自动重发。' : result ? '已取得准确执行结果及退出/请求终态证据。' : record.resultTooLarge ? '执行结果超出本进程核查缓存上限；不能用截断正文恢复为完整成功。' : '已证明执行退出或请求结束，但没有可核验的执行结果。',
       });
     },
   };

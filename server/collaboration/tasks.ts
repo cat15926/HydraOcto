@@ -22,6 +22,7 @@ interface TaskPort {
   memberInstance(cid: string, id: string): RoomMemberInstance;
   isCurrent(member: RoomMemberInstance): boolean;
   settleOffer(handoff: TaskHandoff): void;
+  assertObligationHandoff?(obligation: Obligation, invocationId?: string, custodyCallId?: string): void;
   contract(id: string): ExecutionContractSnapshot;
   addSource(input: Pick<SourceWork, 'conversationId' | 'kind' | 'content' | 'requestedTargets' | 'depth'> & Partial<Pick<SourceWork, 'parentInvocationId' | 'authorMemberId' | 'taskRef' | 'handoffPolicy'>>): SourceWork;
   message(conversationId: string, content: string, sourceId?: string): void;
@@ -114,6 +115,28 @@ export class OrdinaryTaskService {
       fail('当前委托不能占用这项任务。','task_source_conflict');
     this.bind(t,i,source);this.save(t,'task.execution_bound',{invocationId:i.id});
   }
+  /** Internal admission only: bind the user's guarded request without creating another delivery. */
+  createGuardedObligation(source: SourceWork, i: CollaborationInvocation, goal: string): OrdinaryTask {
+    const c = this.port.contract(i.id), current = this.port.memberInstance(i.conversationId,i.memberId);
+    if (source.kind !== 'user' || source.responsibilityGuard !== 'required-v1' || c.responsibilityGuard !== 'required-v1' ||
+        c.snapshotOrigin !== 'admission' || !c.obligationPolicy || i.status !== 'prepared' || i.dispatchStarted ||
+        i.acceptance !== 'unknown' || (i.cancelRevision ?? 0) !== 0 || source.withdrawnAt ||
+        source.conversationId !== i.conversationId || !source.requestedTargets.includes(i.memberId) ||
+        !c.roomMember || c.roomMember.id !== current.id || c.roomMember.generation !== current.generation ||
+        i.roomMember?.id !== current.id || i.roomMember.generation !== current.generation || !this.port.isCurrent(current) ||
+        this.sourceFor(i).id !== source.id || typeof goal !== 'string' || !goal.trim() || goal.length > 20000)
+      fail('责任保障缺少准确的待执行请求或有效成员。','task_source_conflict');
+    this.target(i.conversationId,i.memberId);
+    if (this.list(i.conversationId).filter(t => t.status !== 'done' && !t.disposition).length >= 100)
+      fail('本会话未完成任务达到 100 项，请先整理。');
+    const t: OrdinaryTask = {id:randomUUID(),conversationId:i.conversationId,title:goal.slice(0,200),description:goal,
+      ownerMemberId:i.memberId,ownerRevision:1,revision:1,status:'todo',createdBy:{kind:'user'},createdAt:now(),updatedAt:now()};
+    this.port.db.prepare('INSERT INTO cc_ordinary_tasks VALUES(?,?,?)').run(t.id,t.conversationId,JSON.stringify(t));
+    // Do not use the shared, potentially multi-recipient user source as currentSourceId:
+    // completing one task must never withdraw the other recipients' deliveries.
+    this.bind(t,i,source); this.save(t,'task.created',{ownerMemberId:i.memberId,responsibilityGuard:'required-v1'});
+    return t;
+  }
   bindAdmission(source: SourceWork, i: CollaborationInvocation): void {
     if (!source.taskRef) return;
     if (this.admissionReason(source)) fail('任务来源已失效，不能领取。', 'task_source_conflict');
@@ -197,7 +220,7 @@ export class OrdinaryTaskService {
       }); return { ...result.result, replayed: result.replayed };
     });
   }
-  handoff(taskId: string, input: HandoffOrdinaryTask, invocationId?: string) {
+  handoff(taskId: string, input: HandoffOrdinaryTask, invocationId?: string, custodyCallId?: string) {
     return this.port.tx(() => {
       const actor = this.actor(invocationId);
       const result = this.port.command(`task-handoff:${taskId}:${input.requestId}`, { ...input, actor }, () => {
@@ -207,6 +230,7 @@ export class OrdinaryTaskService {
           executionRef: structuredClone(t.executionRef), sourceId: '', sourceRevision: 1, sourceDigest: '', state: 'waiting', reason: text(input.reason, '交接说明', 2000), revision: 1, stopRequested: actor.kind === 'user' && input.stopCurrent === true, createdAt: now(), updatedAt: now() };
         const root=this.rows<Obligation>('cc_obligations','WHERE conversation_id=?',[t.conversationId])
           .find(o=>o.taskId===t.id && !o.parentId && !['delivered','cancelled'].includes(o.state));
+        if(root)this.port.assertObligationHandoff?.(root,invocationId,custodyCallId);
         if (root?.reportAcceptancePolicy && this.rows<Obligation>('cc_obligations','WHERE conversation_id=?',[t.conversationId])
           .some(child => child.parentId === root.id && child.state === 'awaiting_acceptance'))
           fail('请先验收待处理的子报告，再整体交班。');

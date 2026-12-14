@@ -96,13 +96,19 @@ export class CooperationService {
       this.putSource(s); this.changed(c.id); this.newUserInput(c.id, route.targets); this.port.event(c.id, 'source.targets_resolved', { sourceId: s.id, targets: route.targets }); return true;
     } catch (e) { if (e instanceof AppError && e.code === 'no_routable_member') return false; throw e; }
   }
+  private sameFollowupPolicy(i: CollaborationInvocation, s: SourceWork): boolean {
+    return this.store.contract(i.id).followupPolicy === s.followupPolicy;
+  }
   private sameProjectAccess(i: CollaborationInvocation, s: SourceWork): boolean {
     // An image belongs only to its own turn, including while that turn is still running.
     if (this.store.workbench.imageReferences(s.conversationId, s.attachmentIds).length) return false;
     const primary = this.store.visibility.primary(i.id);
-    if (this.store.obligations.isBoundSource(s.id) || this.store.obligations.isBoundSource(primary.id)) return false;
+    if (s.responsibilityGuard || primary.responsibilityGuard || this.store.obligations.isBoundSource(s.id) || this.store.obligations.isBoundSource(primary.id)) return false;
     if (this.store.workbench.imageReferences(i.conversationId, primary.attachmentIds).length) return false;
     const contract = this.store.contract(i.id);
+    // Reading/steering also consumes a source. A native-session fingerprint only
+    // protects later turns, so it cannot enforce this boundary for a running turn.
+    if (!this.sameFollowupPolicy(i,s)) return false;
     if (s.roomRuleTurn?.kind === 'player' || primary.roomRuleTurn?.kind === 'player' || s.publicStatement || primary.publicStatement || requiresFreshMemberContext(contract.memberContext)) return false;
     // A new personal request must freeze its own authorized record and tool set at admission.
     if (s.memberContextPolicy && i.roomMember && !s.projectWork && !s.projectReview) {
@@ -111,7 +117,8 @@ export class CooperationService {
     }
     if (contract.projectReview || s.projectReview || s.projectRepair || s.projectCiRepair || s.allowCiRepair || s.allowReviewRevision) return false;
     if (contract.projectWork && (primary.projectRepair || primary.projectCiRepair || primary.allowCiRepair || primary.allowReviewRevision)) return false;
-    return contract.projectWork === s.projectWork && (!s.projectWork || contract.workspaceGrant?.revision === s.projectGrantRevision);
+    return contract.projectWork === s.projectWork && (!s.projectWork || contract.workspaceGrant?.revision === s.projectGrantRevision &&
+      (contract.projectAccessMode ?? 'project-work') === (s.projectAccessMode ?? 'project-work'));
   }
   canConsume(i: CollaborationInvocation, s: SourceWork): boolean {
     if (!this.sameProjectAccess(i, s)) return false;
@@ -364,6 +371,7 @@ export class CooperationService {
   exposures(cid?: string) { return this.data.rows<InputExposure>('cc_input_exposures', cid); }
   detail(cid: string) { return { queue: this.queue(cid), groups: this.groups(cid), inputExposures: this.exposures(cid), inputHandoffs: this.handoffs(cid) }; }
   bindContinuation(s: SourceWork, deliveryMode?: 'next_turn' | 'continue_current') {
+    if (s.responsibilityGuard) return;
     if ((deliveryMode === 'next_turn' && !s.projectWork) || s.excerptRefs?.length || s.requestedTargets.length !== 1) return;
     for (const d of this.data.rows<Delivery>('cc_deliveries').filter(d => d.sourceId === s.id)) {
       const i = this.store.invocations(s.conversationId).find(i => i.memberId === d.memberId && ['prepared', 'running'].includes(i.status));
@@ -392,6 +400,7 @@ export class CooperationService {
             const i = this.store.invocation(ref.invocationId);
             if (!this.store.members().some(m => m.id === d.memberId && m.enabled) || !c.memberIds.includes(d.memberId)) continue;
             if (i.roomMember?.id !== d.roomMember?.id || i.responseId !== ref.responseId || (i.cancelRevision ?? 0) !== ref.cancelRevision || !['prepared', 'running'].includes(i.status)) { ref.fallback = true; ref.reason = '原运行已结束或取消，尚未发送的输入保留排队。'; this.saveDelivery(d); continue; }
+            if (!this.sameFollowupPolicy(i,s)) { ref.fallback = true; ref.reason = '当前执行与新请求的跟进契约不同，保留下一轮投递。'; this.saveDelivery(d); continue; }
             // Admission will hold a pending project source if the grant was revoked or replaced.
             if (!this.projectGrantStillValid(i,s)) continue;
             if (!ready.has(i.id) || !i.nativeSessionId || !i.nativeTurnId || this.handoffs().some(h => h.invocationId === i.id && ['sent', 'unknown'].includes(h.state))) continue;
@@ -410,7 +419,7 @@ export class CooperationService {
       if (h.state === 'read' || (h.state === 'accepted' && observation.state !== 'read') || h.state === 'not_accepted') return h;
       h.evidence = [...(h.evidence ?? []), observation].slice(-32);
       const i = this.store.invocation(h.invocationId), r = this.store.response(h.responseId), s = this.source(h.sourceId), d = this.delivery(h.deliveryId);
-      const scopeValid = this.projectGrantStillValid(i,s);
+      const scopeValid = this.sameFollowupPolicy(i,s) && this.projectGrantStillValid(i,s);
       const bindingValid = scopeValid && (i.cancelRevision ?? 0) === h.cancelRevision && i.responseId === h.responseId && i.nativeSessionId === h.nativeSessionId && i.nativeTurnId === h.nativeTurnId && s.revision === h.sourceRevision && digest(s.content) === h.sourceDigest && !s.withdrawnAt && d.handoffId === h.id && d.revision === h.deliveryRevision && r.inputRevision === h.inputRevision;
       const valid = bindingValid && i.status === 'running' && this.store.members().some(m => m.id === h.memberId && m.enabled) && this.data.get<Conversation>('cc_conversations', h.conversationId).memberIds.includes(h.memberId);
       if (h.state === 'accepted' && observation.state === 'read') {

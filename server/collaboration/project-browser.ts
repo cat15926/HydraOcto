@@ -1,3 +1,5 @@
+import type {ExecutionLifecycle} from '../../shared/execution-lifecycle.js';
+import {drainDetachedProcess} from './host-process-close.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
@@ -99,7 +101,7 @@ async function relay(req:HTTPRequest,origin:URL,verify:()=>void,signal:AbortSign
 export class ProjectBrowser {
   private active=new Set<string>();
   constructor(private store:CollaborationStore,private previews:ProjectPreviews,private directory:string) {}
-  async check(id:string,args:Record<string,unknown>,callId:string,signal:AbortSignal) {
+  async check(id:string,args:Record<string,unknown>,callId:string,signal:AbortSignal,lifecycle?:ExecutionLifecycle) {
     const grant=this.store.requireProjectCapability(id,'projectBrowser');
     const run=this.store.invocation(id),cid=run.conversationId;
     const steps=stepsFor(args),old=this.store.projectToolEvents(id,'project_browser').findLast(e=>e.callId===callId);
@@ -114,7 +116,7 @@ export class ProjectBrowser {
     const origin=new URL(state.url);
     const timeout=AbortSignal.any([signal,AbortSignal.timeout(75000)]);
     const verify=()=>{
-      timeout.throwIfAborted();this.store.requireProjectCapability(id,'projectBrowser');
+      timeout.throwIfAborted();if(lifecycle&&lifecycle.snapshot().phase!=='active')throw new Error('原执行已停止接收浏览器操作。');this.store.requireProjectCapability(id,'projectBrowser');
       const current=this.previews.state(cid);
       if(current.id!==state.id || current.status!=='running' || current.url!==state.url) throw new AppError(409,'原项目预览已停止或切换。');
     };
@@ -125,18 +127,27 @@ export class ProjectBrowser {
     if(this.active.has(cid) || this.active.size>=3) throw new AppError(409,'浏览器正在验收页面，请稍后重试。');
     this.active.add(cid);
     let browser, timer:NodeJS.Timeout|undefined;
+    const native=lifecycle?.begin({id:'browser-host:'+randomUUID(),kind:'native',business:'not_tracked'});
+    const callbacks=lifecycle?.begin({id:'browser-callbacks:'+randomUUID(),kind:'tool',business:'not_tracked'});
+    const pending=new Set<Promise<unknown>>();
+    const track=(p:Promise<unknown>)=>{pending.add(p);void p.finally(()=>pending.delete(p)).catch(()=>{});};
+    callbacks?.started('browser-callbacks-start:'+randomUUID());
+    let closeBrowser:(()=>Promise<void>)|undefined;
     try {
       record('started');
       browser=await puppeteer.launch({executablePath,headless:true,pipe:true,timeout:12000,handleSIGINT:false,handleSIGTERM:false,handleSIGHUP:false,
         env:{PATH:'/usr/bin:/bin',LANG:'en_US.UTF-8'},args:['--no-first-run','--disable-extensions','--disable-background-networking','--disable-sync',
           '--proxy-server=http://127.0.0.1:9','--proxy-bypass-list=<-loopback>','--force-webrtc-ip-handling-policy=disable_non_proxied_udp']});
+      native?.started('browser-spawn:'+randomUUID());
       const session=browser;
-      timer=setInterval(()=>{try{verify();}catch{void session.close().catch(()=>{});}},250);
+      let closing:Promise<void>|undefined;
+      closeBrowser=()=>closing??=session.close();
+      timer=setInterval(()=>{try{verify();}catch{void (lifecycle?closeBrowser!():session.close()).catch(()=>{});}},250);
       const page=await browser.newPage();
       await page.setViewport({width:1000,height:760});
       await page.setBypassServiceWorker(true);await page.setRequestInterception(true);
-      page.on('request',r=>{void relay(r,origin,verify,timeout);});
-      page.on('dialog',d=>{void d.dismiss().catch(()=>{});});
+      page.on('request',r=>{const p=relay(r,origin,verify,timeout);if(lifecycle)track(p);else void p;});
+      page.on('dialog',d=>{const p=d.dismiss().catch(()=>{});if(lifecycle)track(p);else void p;});
       await page.goto(state.url,{waitUntil:'networkidle2',timeout:12000});
       await currentPage(page,origin.origin);verify();
       await mkdir(folder,{recursive:true,mode:0o700});
@@ -156,7 +167,19 @@ export class ProjectBrowser {
       record('failed',{passed:false,error:timeout.aborted?'页面操作已取消。':(e as Error).message.slice(0,240)});
       throw e;
     } finally {
-      clearInterval(timer);try{await browser?.close();}finally{this.active.delete(cid);}
+      clearInterval(timer);
+      try{
+        if(!lifecycle)await browser?.close();
+        else{
+          try{await closeBrowser?.();}
+          finally{
+            while(pending.size)await Promise.allSettled([...pending]);
+            callbacks!.confirm({proof:'tool_callback_settled',evidenceId:'browser-callbacks-settled:'+randomUUID()});
+            if(browser&&await drainDetachedProcess(browser.process()?.pid))native!.confirm({proof:'native_tree_exit',evidenceId:'browser-tree-exit:'+randomUUID()});
+            else native!.markUnknown('exit_unconfirmed');
+          }
+        }
+      }finally{this.active.delete(cid);}
     }
   }
   async image(invocationId:string,evidenceId:string,when:'before'|'after') {

@@ -1,10 +1,11 @@
-import { randomBytes } from 'node:crypto';
+import type {ExecutionCloseIdentity,ManagedJobOwnerReceipt} from '../../shared/execution-lifecycle.js';
+import { randomBytes,randomUUID,createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { extname,join } from 'node:path';
-import { mkdirSync,readFileSync,renameSync,writeFileSync } from 'node:fs';
+import { mkdirSync,readFileSync,renameSync,writeFileSync,openSync,fsyncSync,closeSync,lstatSync } from 'node:fs';
 import type { Conversation, WorkspaceGrant } from '../../shared/collaboration.js';
-import type { PreviewHttpRequest, PreviewHttpResponse, ProjectServiceRequest, ProjectPreviewState } from '../../shared/project-preview.js';
-import { AppError } from '../store.js';
+import type { PreviewHttpRequest, PreviewHttpResponse, ProjectServiceRequest, ProjectPreviewState, WorkspaceChangeBlock } from '../../shared/project-preview.js';
+import { AppError,canonical } from '../store.js';
 import { discoverableProjectPath, readPreviewAsset } from './project-file-read.js';
 import { verifyWorkspace } from './workbench.js';
 
@@ -19,6 +20,7 @@ interface Instance {
   forward?: (input:PreviewHttpRequest)=>Promise<PreviewHttpResponse>;
   download?: (allow:boolean)=>void;
   task?: Promise<void>;
+  taskPending?: boolean;
 }
 
 const mime: Record<string,string> = {
@@ -27,6 +29,14 @@ const mime: Record<string,string> = {
   '.svg':'image/svg+xml', '.woff':'font/woff', '.woff2':'font/woff2', '.ttf':'font/ttf',
 };
 const wrapperPath = '/.project-preview';
+const confirmedJournal=(value:any)=>value?.teardownPolicy==='project-service-close-v1' && value.teardown==='confirmed' && value.settled===true && typeof value.id==='string' && /^[a-f0-9]{36}$/.test(value.id) && typeof value.grantDigest==='string' && /^[a-f0-9]{64}$/.test(value.grantDigest);
+/** Bounded historical display only. Log content never establishes exit or authority. */
+function journalLogs(value:unknown):ProjectPreviewState['logs'] {
+  if(!Array.isArray(value))return [];
+  return value.slice(-40).filter((entry):entry is {time:string;message:string}=>!!entry && typeof entry==='object' &&
+    typeof entry.time==='string' && (entry.time==='' || Number.isFinite(Date.parse(entry.time))) && typeof entry.message==='string')
+    .map(({time,message})=>({time:time.slice(0,40),message:message.length>400?message.slice(0,399)+'…':message}));
+}
 const idle = (): ProjectPreviewState => ({status:'idle',logs:[]});
 const live = (instance:Instance) => !instance.controller.signal.aborted;
 function log(instance: Instance, message: string) {
@@ -59,6 +69,23 @@ export class ProjectPreviews {
     this.sweep.unref();
   }
 
+  /** Read only: changing a grant must never implicitly stop a managed service. */
+  workspaceChangeBlock(cid:string):WorkspaceChangeBlock|undefined {
+    const block=(state:WorkspaceChangeBlock['state']):WorkspaceChangeBlock=>({owner:'project-preview-manager',state,
+      message:state==='running'?'本会话的项目服务仍在运行，请先停止服务，再调整目录或权限。':
+        state==='stopping'?'本会话的项目服务正在停止，退出确认前不能调整目录或权限。':'上次项目服务的退出仍待核查，确认释放前不能调整目录或权限。'});
+    const instance=this.instances.get(cid);
+    if(instance?.state.mode==='service') {
+      if(instance.taskPending)return block(live(instance)?'running':'stopping');
+      return instance.state.teardown==='confirmed'?undefined:block('unknown');
+    }
+    if(!this.journal||!/^[a-z0-9-]{1,80}$/i.test(cid))return;
+    try {
+      const value=JSON.parse(readFileSync(join(this.journal,cid+'.json'),'utf8'));
+      return confirmedJournal(value) ? undefined : block('unknown');
+    } catch(error) { return (error as NodeJS.ErrnoException).code==='ENOENT'?undefined:block('unknown'); }
+  }
+
   private grant(cid:string) {
     const c=this.conversation(cid);
     if (c.archivedAt || c.deletedAt || !c.workspaceGrant) throw new AppError(409,'请在有效会话中选择并授权项目文件夹。');
@@ -75,17 +102,24 @@ export class ProjectPreviews {
     if(!this.journal || !/^[a-z0-9-]{1,80}$/i.test(cid) || this.instances.get(cid)!==instance) return;
     mkdirSync(this.journal,{recursive:true,mode:0o700});
     const file=join(this.journal,cid+'.json'), {id,entry,snapshot,status}=instance.state;
-    writeFileSync(file+'.tmp',JSON.stringify({revision:instance.grant.revision,settled,id,entry,snapshot,status}),{mode:0o600});
+    const data={revision:instance.grant.revision,grantDigest:createHash('sha256').update(canonical(instance.grant)).digest('hex'),settled,id,entry,snapshot,status,teardownPolicy:'project-service-close-v1',teardown:instance.state.teardown??'pending',logs:journalLogs(instance.state.logs)};
+    const fd=openSync(file+'.tmp','w',0o600);
+    try {writeFileSync(fd,JSON.stringify(data));fsyncSync(fd);}finally{closeSync(fd);}
     renameSync(file+'.tmp',file);
+    const parent=openSync(this.journal,'r');try{fsyncSync(parent);}finally{closeSync(parent);}
   }
   private previous(cid:string,revision:number|undefined):ProjectPreviewState|undefined {
     if(!this.journal || !/^[a-z0-9-]{1,80}$/i.test(cid)) return;
     try {
       const item=JSON.parse(readFileSync(join(this.journal,cid+'.json'),'utf8'));
-      if(revision!==item.revision || typeof item.id!=='string') return;
-      return {id:item.id,entry:item.entry,snapshot:item.snapshot,mode:'service',
-        status:item.settled && item.status==='stopped'?'stopped':'failed',
-        logs:[{time:'',message:item.settled?'上次开发服务已结束。':'平台与原开发服务的连接已中断，旧预览地址已失效。'}]};
+      const confirmed=confirmedJournal(item), previousAuthorization=revision!==item.revision;
+      if(typeof item.id!=='string' || (previousAuthorization && confirmed)) return;
+      const logs=journalLogs(item.logs);
+      return {id:item.id,entry:item.entry,snapshot:item.snapshot,mode:'service',restoredLogSnapshot:true,teardown:confirmed?'confirmed':'unknown',
+        ...(previousAuthorization?{previousAuthorization:true as const}:{}),
+        status:confirmed && item.status==='stopped'?'stopped':'failed',
+        logs:[...logs,{time:'',message:confirmed?'上次开发服务已确认退出。':'原开发服务的退出尚未确认，旧预览地址已失效。'},
+          ...(!Array.isArray(item.logs)?[{time:'',message:'旧记录未保存详细日志，无法还原原服务输出。'}]:[])]};
     }catch{return;}
   }
   state(cid:string) {
@@ -126,20 +160,22 @@ export class ProjectPreviews {
       await instance.task;
     }
   }
-  start(cid:string, expected:unknown, revision:unknown, mode:'static'|'service'='static', guard?:()=>void) {
+  start(cid:string, expected:unknown, revision:unknown, mode:'static'|'service'='static', guard?:()=>void, owner?:{identity:ExecutionCloseIdentity;accept:(receipt:ManagedJobOwnerReceipt)=>void}) {
     const old=this.state(cid), grant=this.grant(cid);
     if(this.closed || grant.revision!==revision || (old.id ?? null)!==expected) throw new AppError(409,'项目或预览状态已变更，请刷新后重试。');
     if(old.status==='starting' || old.status==='running') {
       if ((old.mode ?? 'static')!==mode) throw new AppError(409,'请先停止当前预览，再切换启动方式。');
       return old;
     }
+    const blocked=this.workspaceChangeBlock(cid);
+    if(blocked)throw new AppError(409,blocked.message,'project_service_unsettled');
     if(mode==='service' && (grant.mode!=='project-work' || !this.runService))
       throw new AppError(409,'启动开发服务需要项目工作授权和已登记的 Linux 虚拟机。');
     if(mode==='service' && [...this.instances.entries()].some(([other,i])=>other!==cid && live(i) && i.state.mode==='service'))
       throw new AppError(409,'另一会话正在使用项目虚拟机运行开发服务，请先停止该服务。');
     if([...this.instances.values()].filter(live).length >= 8) throw new AppError(409,'已有 8 个项目预览在运行，请先停止其中一个。');
     if(this.instances.size>=128 && !this.instances.has(cid)) {
-      const evict=[...this.instances].find(([,instance])=>!live(instance));
+      const evict=[...this.instances].find(([,instance])=>!live(instance) && (instance.state.mode!=='service' || instance.state.teardown==='confirmed'));
       if(!evict) throw new AppError(409,'预览数量已达上限，请先停止已打开的预览。');
       this.instances.delete(evict[0]);
     }
@@ -147,9 +183,24 @@ export class ProjectPreviews {
     const instance:Instance={state:{id,status:'starting',logs:[]},grant:structuredClone(grant),controller:new AbortController(),host,directory:'',readers:0};
     this.instances.set(cid,instance);
     if(mode==='service') {
-      instance.state.mode='service';instance.state.entry='npm run dev';
-      this.save(cid,instance,false);
-      instance.task=this.service(cid,instance,guard);
+      instance.state.mode='service';instance.state.entry='npm run dev';instance.state.teardown='pending';
+      if(owner){
+        try{
+          if(!this.journal)throw new AppError(409,'开发服务的持久归属目录尚未配置。');
+          mkdirSync(this.journal,{recursive:true,mode:0o700});
+          const info=lstatSync(this.journal);
+          if(!info.isDirectory()||info.uid!==process.getuid?.()||(info.mode&0o077))throw new Error('开发服务归属目录不安全。');
+          const receipt:ManagedJobOwnerReceipt={id:randomUUID(),policy:'drain-v1',identity:structuredClone(owner.identity),managedJobId:id,ownerId:'project-preview-manager',grantRevision:grant.revision,grantDigest:createHash('sha256').update(canonical(grant)).digest('hex'),createdAt:new Date().toISOString()};
+          const file=openSync(join(this.journal,'owner-'+receipt.id+'.json'),'wx',0o600);
+          try{writeFileSync(file,JSON.stringify(receipt));fsyncSync(file);}finally{closeSync(file);}
+          const parent=openSync(this.journal,'r');try{fsyncSync(parent);}finally{closeSync(parent);}
+          // Persist the recoverable starting state before ownership changes. No required write remains after acceptance.
+          this.save(cid,instance,false);
+          owner.accept(receipt);
+        }catch(error){stop(instance,'开发服务归属登记未完成，未启动。',true);instance.state.teardown='confirmed';this.save(cid,instance,true);throw error;}
+      }
+      if(!owner)this.save(cid,instance,false);
+      instance.taskPending=true;instance.task=this.service(cid,instance,guard);
     } else void this.launch(cid,instance);
     return instance.state;
   }
@@ -193,6 +244,7 @@ export class ProjectPreviews {
 
   private async service(cid:string,instance:Instance,guard?:()=>void) {
     const signal=instance.controller.signal;
+    let observed:'confirmed'|'unknown'|undefined;
     const verify=()=>{
       signal.throwIfAborted();
       if(this.instances.get(cid)!==instance || !matches(this.grant(cid),instance.grant))
@@ -201,6 +253,7 @@ export class ProjectPreviews {
     };
     try {
       await this.runService!({grant:instance.grant,signal,verify,
+        teardown:confirmed=>{if(instance.taskPending && observed!=='unknown')observed=confirmed?'confirmed':'unknown';},
         snapshot:sha=>{verify();instance.state.snapshot=sha;this.save(cid,instance,false);},
         log:message=>{if(live(instance) && message.trim()) log(instance,message);},
         allowDownload:(lock,packages)=>new Promise(resolve=>{
@@ -212,15 +265,18 @@ export class ProjectPreviews {
           void this.listen(cid,instance).catch(()=>stop(instance,'无法打开开发服务预览。',true));
         }});
       if(live(instance)) stop(instance,'开发服务已退出。',true);
-      log(instance,'虚拟机已结束本次服务进程。');
-      this.save(cid,instance,true);
+      if(observed==='confirmed')log(instance,'虚拟机已结束本次服务进程。');
     } catch(e) {
       const message=(e as Error).message;
       if(live(instance)) stop(instance,message,true); else {
         if(message.includes('未确认')) instance.state.status='failed';
         log(instance,message);
       }
-      this.save(cid,instance,!message.includes('未确认'));
+    } finally {
+      instance.taskPending=false;instance.state.teardown=observed??'unknown';
+      if(instance.state.teardown==='unknown')log(instance,'项目服务退出尚未确认，目录与权限保持保护。');
+      try {this.save(cid,instance,instance.state.teardown==='confirmed');}
+      catch {instance.state.teardown='unknown';log(instance,'服务退出凭据保存失败，目录与权限保持保护。');}
     }
   }
 

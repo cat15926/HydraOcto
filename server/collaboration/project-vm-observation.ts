@@ -1,11 +1,9 @@
-import { execFile } from 'node:child_process';
+import {runHostProbe,type HostProbeScope} from './host-probe.js';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { promisify } from 'node:util';
 import type { AcceptanceEvidence, ProjectDomainObservation } from '../../shared/collaboration.js';
 import type { ProjectVm } from './project-vm.js';
 
-const exec = promisify(execFile);
 const tag = 'project_pid_namespace_v1';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const integer = /^[1-9][0-9]{0,19}$/;
@@ -49,10 +47,10 @@ except (FileNotFoundError,ProcessLookupError):
  try: report(None if start(pid)==ticks else 'exited')
  except (FileNotFoundError,ProcessLookupError):report('exited')`;
 
-async function probe(vm:ProjectVm,args:string[],signal?:AbortSignal):Promise<unknown> {
-  const result=await exec(vm.lima,['shell','--workdir=/','--shell=/bin/sh','--preserve-env=false','--reconnect=false',vm.instance,'--',
+async function probe(vm:ProjectVm,args:string[],signal?:AbortSignal,scope:HostProbeScope={}):Promise<unknown> {
+  const result=await runHostProbe(vm.lima,['shell','--workdir=/','--shell=/bin/sh','--preserve-env=false','--reconnect=false',vm.instance,'--',
     'sudo','-n','/usr/bin/python3','-I','-c',guestProbe,...args],
-    {cwd:'/',env:{HOME:homedir(),LIMA_HOME:vm.limaHome,PATH:'/usr/bin:/bin:/usr/sbin:/sbin',LC_ALL:'C'},timeout:3500,maxBuffer:4096,signal});
+    {cwd:'/',env:{HOME:homedir(),LIMA_HOME:vm.limaHome,PATH:'/usr/bin:/bin:/usr/sbin:/sbin',LC_ALL:'C'},timeout:3500,maxBuffer:4096,signal,remote:true},scope);
   return JSON.parse(result.stdout);
 }
 function kernelId(input:unknown): input is {pid:string;ticks:string;namespace:string} {
@@ -60,9 +58,9 @@ function kernelId(input:unknown): input is {pid:string;ticks:string;namespace:st
   const fields=input as Record<string,unknown>;
   return ['pid','ticks','namespace'].every(k=>typeof fields[k]==='string' && integer.test(fields[k] as string));
 }
-export async function captureProjectDomain(vm:ProjectVm,invocationId:string,nonce:string,signal:AbortSignal) {
+export async function captureProjectDomain(vm:ProjectVm,invocationId:string,nonce:string,signal:AbortSignal,scope:HostProbeScope={}) {
   if (!uuid.test(invocationId) || !/^[a-f0-9]{64}$/.test(nonce)) return;
-  const id=await probe(vm,['capture',vm.bootId,nonce],signal);
+  const id=await probe(vm,['capture',vm.bootId,nonce],signal,scope);
   if (kernelId(id)) return {observation:tag,invocationId,backend:backendId(vm),bootId:vm.bootId,pid:id.pid,ticks:id.ticks,namespace:id.namespace};
 }
 export async function observeProjectDomain(vm:ProjectVm|undefined,invocationId:string,evidence:AcceptanceEvidence[]):Promise<ProjectDomainObservation> {

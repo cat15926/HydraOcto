@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import {mkdtempSync,realpathSync,rmSync,statSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import type { RuntimeEvent, RuntimeRequest } from '../shared/collaboration.js';
 import { NativeToolEvidence } from '../server/collaboration/native-tool-evidence.js';
 import { createCollaborationRuntime } from '../server/collaboration/runtime.js';
@@ -37,20 +40,30 @@ test('Claude pairs tool results only with the observed root session and native c
 });
 
 test('unverified host never launches a read-only CLI in response to a project-write request', async () => {
+  const directory=mkdtempSync(join(realpathSync(tmpdir()),'native-unverified-host-')),identity=statSync(directory);
+  try {
   const runtime = createCollaborationRuntime({ codexPath: '/does-not-exist', claudePath: '/does-not-exist' });
   for (const [carrier, provider] of [['codex-app-server','codex'],['claude-cli','claude']] as const) {
     for (const auth of ['api', 'cli'] as const) {
       const events: RuntimeEvent[] = [];
       const member = { id: 'm', name: 'm', enabled: true, instructions: '', carrier, accountId: 'a' };
       const account = { id: 'a', name: 'a', provider, auth };
-      const capability = runtime.projectWorkAvailability!(member, account);
+      const grant = {path:directory,device:identity.dev,inode:identity.ino,revision:1,authorizedAt:'2026-01-01T00:00:00.000Z',mode:'project-work' as const,conversationId:'c',memberIds:['m'],memberBindings:{m:'synthetic'}};
+      const capability = runtime.projectWorkAvailability!(member, account, grant);
       assert.equal(capability.available, false);
-      const result = runtime.invoke({ member, account, projectWork: true, cwd: '/project', invocationId: carrier + auth, conversationId: 'c', prompt: '', signal: new AbortController().signal, onToolCall: async () => null, onEvent: e => events.push(e) } as RuntimeRequest);
-      await assert.rejects(result, error => error instanceof Error && error.message === capability.reason);
+      const request = { member, account, projectWork: true, cwd: directory, invocationId: carrier + auth, conversationId: 'c', prompt: '', signal: new AbortController().signal, onToolCall: async () => null, onEvent: e => events.push(e) } as RuntimeRequest;
+      // Missing authority must fail before the unverified-host check. Supplying
+      // a declared RW grant separately exercises the original no-downgrade gate.
+      await assert.rejects(runtime.invoke(request), /本轮没有原生项目权限/);
+      assert.ok(events.some(e => e.kind === 'not_accepted'));
+      assert.ok(!events.some(e => e.kind === 'exposed' || e.kind === 'prepared'));
+      events.length = 0;
+      await assert.rejects(runtime.invoke({...request,invocationId:request.invocationId+'-declared-grant',workspaceGrant:grant,projectAccessMode:'project-work'}), error => error instanceof Error && error.message === capability.reason);
       assert.ok(events.some(e => e.kind === 'not_accepted'));
       assert.ok(!events.some(e => e.kind === 'exposed' || e.kind === 'prepared'));
     }
   }
+  } finally {rmSync(directory,{recursive:true,force:true});}
 });
 
 test('Codex records completed batch paths even when the started item has none, and retains only project-relative paths', () => {

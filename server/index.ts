@@ -22,6 +22,10 @@ import { chooseProjectFolder, chooseInspectionFile, type ProjectFilePicker, type
 import { collaborationHttp } from './collaboration/http.js';
 
 export interface ApplicationOptions {
+  /** Candidate rollout: only new, eligible sources adopt the atomic follow-up contract. */
+  atomicFollowup?: boolean;
+  /** Trusted embedding rollout; never accepted from user/member input. */
+  executionClosePolicy?: 'drain-v1' | 'legacy';
   port?: number; host?: '127.0.0.1'; dataDir?: string; workspace?: string; staticDir?: string;
   provider?: Provider; modelBaseUrl?: string; modelName?: string; modelApiKey?: string;
   approvalTtlMs?: number; providerTimeoutMs?: number; leaseMs?: number; startWorker?: boolean;
@@ -55,6 +59,10 @@ function json(response: ServerResponse, status: number, body: unknown): void { r
 const mimeTypes: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json; charset=utf-8', '.woff2': 'font/woff2' };
 
 export async function createApplication(options: ApplicationOptions = {}) {
+  const rollout = process.env.COLLAB_ATOMIC_FOLLOWUP;
+  if (options.atomicFollowup === undefined && rollout !== undefined && rollout !== '0' && rollout !== '1')
+    throw new Error('COLLAB_ATOMIC_FOLLOWUP must be 0 or 1.');
+  const atomicFollowup = options.atomicFollowup ?? rollout === '1';
   const port = options.port ?? Number(process.env.APP_PORT ?? '4310');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('APP_PORT must be a valid port number.');
   const host = options.host ?? '127.0.0.1';
@@ -81,9 +89,11 @@ export async function createApplication(options: ApplicationOptions = {}) {
   const commands = new Commands(store, worker, gateway);
   const csrfToken = randomBytes(32).toString('hex');
   const collaborationRuntime = options.collaborationRuntime ?? createCollaborationRuntime({privateRoots:[dataDir]});
-  const collaborationStore = new CollaborationStore(store, { externalOperations:options.externalOperations, workspace, mcpReaders, singleProjectVm: !options.collaborationRuntime, artifactDir: resolve(dataDir, 'collaboration-artifacts'),
-    projectWorkAvailability: collaborationRuntime.projectWorkAvailability?.bind(collaborationRuntime) });
+  let workspaceChangeBlock:(cid:string)=>ReturnType<ProjectPreviews['workspaceChangeBlock']> = () => undefined;
+  const collaborationStore = new CollaborationStore(store, { executionClosePolicy:options.executionClosePolicy==='legacy'?undefined:options.executionClosePolicy??collaborationRuntime.executionClosePolicy, atomicFollowup, externalOperations:options.externalOperations, workspace, mcpReaders, singleProjectVm: !options.collaborationRuntime, artifactDir: resolve(dataDir, 'collaboration-artifacts'),
+    projectWorkAvailability: collaborationRuntime.projectWorkAvailability?.bind(collaborationRuntime), workspaceChangeBlock:cid=>workspaceChangeBlock(cid) });
   const previews=new ProjectPreviews(cid=>collaborationStore.workbench.conversation(cid),collaborationRuntime.runProjectService?.bind(collaborationRuntime),resolve(dataDir,'project-services'));
+  workspaceChangeBlock=cid=>previews.workspaceChangeBlock(cid);
   const browser=new ProjectBrowser(collaborationStore,previews,resolve(dataDir,'browser-evidence'));
   const collaborationEngine = new CollaborationEngine(collaborationStore, collaborationRuntime, { workspace, previews, browser, projectGitHub:options.projectGitHub });
   const collaborationRoutes = collaborationHttp({ browser, previews, dataDir, store: collaborationStore, engine: collaborationEngine, runtime: collaborationRuntime, folderPicker: options.folderPicker ?? chooseProjectFolder, projectFilePicker:options.projectFilePicker ?? chooseInspectionFile, workspace, csrfToken, verifyCsrf, readJson, json });

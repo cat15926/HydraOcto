@@ -88,11 +88,13 @@ test('service grants, dependency approval, stop and restart stay bound to the or
     workspaceGrant:{path:root,device:info.dev,inode:info.ino,mode:'read-only',authorizedAt:'t',revision:1}};
   const journal=join(temp,'journal');let exits=0;
   const previews=new ProjectPreviews(()=>c,async req=>{
+    try {
     req.verify();req.snapshot('one');
     if(!await req.allowDownload('lock',['fixture'])) return;
     if(!exits++) throw new Error('项目缺少 dev 脚本');
     req.listening(async()=>({status:200,mime:'text/plain',body:'b2s='}));
     await new Promise<void>(resolve=>req.signal.addEventListener('abort',()=>resolve(),{once:true}));
+    } finally { req.teardown?.(true); } // Synthetic adapter supplies the exact settled fact; not VM evidence.
   },journal);
   t.after(()=>previews.close());
   assert.throws(()=>previews.start('c',null,1,'service'));

@@ -118,6 +118,15 @@ for line in sys.stdin.buffer:
 
 def launch_parameters(start, origin):
     require(start.get("type") == "start", "first frame must be start")
+    if start.get("executor") == "project-readonly-probe-v1":
+        require(start.get("args")==[] and start.get("env")=={} and not start.get("history") and
+                start.get("projectAccess",{}).get("protocol")=="project-fs-ro-v1","invalid read-only probe")
+        probe=("import json,os,stat;from pathlib import Path;"
+               "p='/mnt/project';assert stat.S_ISDIR(os.stat(p).st_mode);"
+               "assert os.statvfs(p).f_flag & os.ST_RDONLY;"
+               "t=Path('/tmp/readonly-probe');t.write_text('private');assert t.read_text()=='private';t.unlink();"
+               "print(json.dumps({'readOnly':True,'project':p,'scratch':True}))")
+        return Path("/usr/bin/python3").resolve(strict=True),["-I","-c",probe],{}
     if start.get("executor") == "claude-project-command-v1":
         require(start.get("carrier") == "claude" and start.get("args") == [] and
                 start.get("env") == {} and not start.get("history"), "invalid project command worker")
@@ -569,6 +578,72 @@ def serve_history_fs(root_fd):
          direct_io=True, nodev=True, nosuid=True, noexec=True, attr_timeout=0, entry_timeout=0, negative_timeout=0)
 
 
+def serve_project_readonly_fs():
+    """Only this private service exchanges file requests with the trusted supervisor."""
+    from fusepy import FUSE, FuseOSError, Operations
+    serial = 0
+    handles = {}
+    next_handle = 0
+    def call(op, **values):
+        nonlocal serial
+        serial += 1
+        message = dict(id="fs:"+str(serial), op=op, **values)
+        emit(message)
+        line = sys.stdin.buffer.readline(2*1024*1024)
+        if not line or not line.endswith(b"\n"):
+            raise FuseOSError(errno.EIO)
+        response = json.loads(line)
+        if response.get("id") != message["id"]:
+            raise FuseOSError(errno.EIO)
+        if "error" in response:
+            # Error numbers differ across the macOS source and Linux guest.
+            # Trust only protocol error names, never host numeric values or arbitrary attributes.
+            name = response["error"].get("name")
+            allowed = {"EACCES", "EPROTO", "EINVAL", "EBADF", "EIO", "ENOENT", "ELOOP",
+                       "ENOTDIR", "EISDIR", "ESTALE", "EXDEV", "EOVERFLOW", "EMFILE",
+                       "EBUSY", "EOPNOTSUPP", "ENOTSUP", "EROFS"}
+            raise FuseOSError(getattr(errno, name, errno.EIO) if isinstance(name, str) and name in allowed else errno.EIO)
+        return response["result"]
+    def local(path):
+        if path == "/": return ""
+        if not path.startswith("/") or path.startswith("//"):
+            raise FuseOSError(errno.EACCES)
+        return path[1:]
+    class ReadOnlyProject(Operations):
+        def getattr(self, path, fh=None):
+            value = call("stat", **({"handle":handles[fh]} if fh in handles else {"path":local(path)}))
+            return dict(st_mode=(stat.S_IFDIR|0o555) if value["kind"]=="directory" else (stat.S_IFREG|0o444),
+                        st_nlink=value["nlink"],st_size=value["size"],st_uid=os.getuid(),st_gid=os.getgid(),
+                        st_ino=int(value["inode"]),st_mtime=int(value["mtimeNs"])/1e9,
+                        st_ctime=int(value["ctimeNs"])/1e9,st_atime=int(value["mtimeNs"])/1e9)
+        def readdir(self,path,fh):
+            return [".","..",*[entry["name"] for entry in call("list",path=local(path))["entries"]]]
+        def access(self,path,mode):
+            if mode & os.W_OK: raise FuseOSError(errno.EROFS)
+            call("stat",path=local(path)); return 0
+        def open(self,path,flags):
+            nonlocal next_handle
+            if flags & (os.O_WRONLY|os.O_RDWR|os.O_CREAT|os.O_TRUNC|os.O_APPEND):
+                raise FuseOSError(errno.EROFS)
+            result=call("open",path=local(path))
+            next_handle += 1;handles[next_handle]=result["handle"]
+            return next_handle
+        def read(self,path,size,offset,fh):
+            if fh not in handles: raise FuseOSError(errno.EBADF)
+            if not size:return b""
+            result=call("read",handle=handles[fh],size=min(size,65536),offset=offset)
+            return base64.b64decode(result["dataBase64"],validate=True)
+        def release(self,path,fh):
+            handle=handles.pop(fh,None)
+            if handle is None:raise FuseOSError(errno.EBADF)
+            call("close",handle=handle);return 0
+        def statfs(self,path):
+            return dict(f_bsize=4096,f_frsize=4096,f_blocks=0,f_bfree=0,f_bavail=0,f_files=0,f_ffree=0,f_flag=1,f_namemax=255)
+    FUSE(ReadOnlyProject(),"/run/project-readonly-view",foreground=True,allow_other=True,nothreads=True,
+         ro=True,direct_io=True,nodev=True,nosuid=True,noexec=True,use_ino=True,
+         attr_timeout=0,entry_timeout=0,negative_timeout=0)
+
+
 def syscall_policy():
     # Linux sockets such as AF_VSOCK can bypass an IP-only network namespace.
     # Apply the filter to the CLI before exec, inherited by every project child.
@@ -604,7 +679,7 @@ def syscall_policy():
         library.seccomp_release(policy)
 
 
-def sandbox(carrier, executable, args, env, info_fd, gate_fd, filter_fd, project_fd, history=False):
+def sandbox(carrier, executable, args, env, info_fd, gate_fd, filter_fd, project_fd, history=False, read_only=False):
     dest = BIN_DIR + "/" + carrier
     cmd = ["/usr/bin/bwrap", "--unshare-user", "--disable-userns", "--unshare-pid", "--as-pid-1",
            "--new-session", "--die-with-parent", "--cap-drop", "ALL", "--info-fd", str(info_fd),
@@ -626,7 +701,7 @@ def sandbox(carrier, executable, args, env, info_fd, gate_fd, filter_fd, project
             "--ro-bind", "/proc/self/maps", "/proc/self/maps",
             "--dir", "/etc", "--tmpfs", "/tmp",
             "--dir", "/tmp/home", "--dir", "/tmp/home/.codex", "--dir", "/tmp/home/.claude", "--ro-bind", str(executable), dest,
-            "--bind-fd", str(project_fd), PROJECT, "--chdir", PROJECT, "--remount-ro", "/"]
+            "--ro-bind-fd" if read_only else "--bind-fd", str(project_fd), PROJECT, "--chdir", PROJECT, "--remount-ro", "/"]
     if history:
         dest_history = "/tmp/home/.codex/sessions" if carrier == "codex" else "/tmp/home/.claude/projects"
         cmd += ["--bind", "/run/project-history-view", dest_history]
@@ -636,24 +711,98 @@ def sandbox(carrier, executable, args, env, info_fd, gate_fd, filter_fd, project
     return cmd + ["--", dest, *args]
 
 
-async def await_sandbox(pid, pidfd, project_fd, carrier, executable, history=False):
-    # --info-fd identifies the future CLI before bwrap actually finishes its mounts.
-    # Inspect the live inner root while --block-fd still prevents exec and any CLI input.
-    root = Path("/proc", str(pid), "root")
-    history_root = root / ("tmp/home/.codex/sessions" if carrier == "codex" else "tmp/home/.claude/projects")
+def fuse_mount_ready(path, source=None, read_only=False):
+    # mountinfo is kernel metadata. ismount/stat on the view issues a FUSE request
+    # and would deadlock the same event loop that forwards that request to the host.
+    rows = []
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        before, separator, after = line.partition(" - ")
+        left, right = before.split(), after.split()
+        if separator and len(left) >= 6 and len(right) >= 3 and left[4] == path:
+            rows.append((left, right))
+    if not rows:
+        return False
+    require(len(rows) == 1, "ambiguous isolated file view")
+    left, right = rows[0]
+    require(right[0] == "fuse" or right[0].startswith("fuse."), "isolated file view is not FUSE")
+    require(source is None or right[1] == source, "isolated file view source differs")
+    require(not read_only or "ro" in left[5].split(","), "isolated file view is not read-only")
+    return True
+
+
+async def guarded_preparation(operation, guards):
+    # Cancel the coroutine on stop/fault; a blocked OS worker may outlive that
+    # cancellation. It never constitutes an exit receipt (see namespace exit).
+    work = asyncio.ensure_future(operation)
+    try:
+        done, _ = await asyncio.wait([work, *guards], return_when=asyncio.FIRST_COMPLETED)
+        for task in guards:
+            if task in done:
+                task.result()
+                raise ValueError("execution stopped during preparation")
+        return work.result()
+    finally:
+        if not work.done():
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+
+async def await_fuse_mount(path, service, guards, source=None, read_only=False):
+    while True:
+        require(all(not task.done() for task in guards) and service.returncode is None,
+                "isolated file view unavailable")
+        if fuse_mount_ready(path, source, read_only):
+            return
+        await asyncio.sleep(0.02)
+
+
+async def close_supervised_resources(server, processes, tasks):
+    # Killing the exact service releases pending FUSE requests. Never close the
+    # native --block-fd gate: EOF would grant permission to run before host input.
+    server.close()
+    for process in processes:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    waits = [asyncio.create_task(process.wait()) for process in processes]
+    if waits:
+        _, pending = await asyncio.wait(waits, timeout=2)
+        for task in pending:
+            task.cancel()
+    if tasks or waits:
+        await asyncio.gather(*tasks, *waits, return_exceptions=True)
+    # This is bounded local cleanup, not tree-exit proof. The namespace init
+    # exits even if an OS worker remains; only the outer waitpid emits proof.
+
+
+async def await_sandbox(pid, pidfd, project_fd, carrier, executable, history=False, read_only=False):
+    root=Path("/proc",str(pid),"root")
+    history_root=root/("tmp/home/.codex/sessions" if carrier=="codex" else "tmp/home/.claude/projects")
+    def mounted():
+        try:
+            if (not os.path.samefile(root,"/") and
+                os.path.samestat((root/PROJECT[1:]).stat(),os.fstat(project_fd)) and
+                os.path.samefile(root/BIN_DIR[1:]/carrier,executable) and
+                (not history or os.path.samefile(history_root,"/run/project-history-view")) and
+                (root/"tmp/home/.codex").is_dir() and not (root/"proc/1/fd").exists() and
+                not (root/"run/project-cli.pid").exists()):
+                if read_only:
+                    rows=[line.split() for line in (Path("/proc",str(pid),"mountinfo")).read_text().splitlines()]
+                    projects=[row for row in rows if row[4]==PROJECT or row[4].startswith(PROJECT+"/")]
+                    require(len(projects)==1 and "ro" in projects[0][5].split(","),"project view is not exclusively read-only")
+                return True
+        except FileNotFoundError: pass
+        return False
     async with asyncio.timeout(10):
         while True:
-            require(not select.select([pidfd], [], [], 0)[0], "sandbox exited before its mounts were ready")
-            try:
-                if (not os.path.samefile(root, "/") and
-                        os.path.samestat((root / PROJECT[1:]).stat(), os.fstat(project_fd)) and
-                        os.path.samefile(root / BIN_DIR[1:] / carrier, executable) and
-                        (not history or os.path.samefile(history_root, "/run/project-history-view")) and
-                        (root / "tmp/home/.codex").is_dir() and not (root / "proc/1/fd").exists() and
-                        not (root / "run/project-cli.pid").exists()):
-                    return
-            except FileNotFoundError:
-                pass  # Mount tree is still being assembled.
+            require(not select.select([pidfd],[],[],0)[0],"sandbox exited before its mounts were ready")
+            # FUSE metadata needs the same loop's control pump; never block that loop on stat.
+            if await asyncio.to_thread(mounted): return
             await asyncio.sleep(0.01)
 
 
@@ -677,86 +826,117 @@ async def supervise(opts, fd):
     origin = f"http://127.0.0.1:{gateway.port}"
     executable, args, env = launch_parameters(start, origin)
     fd_service = None
+    project_service = None
+    read_only = opts.read_only
+    require((start.get("projectAccess",{}).get("protocol")=="project-fs-ro-v1") == read_only,"project access protocol differs")
+    child = None
+    gate_w = -2
+    input_ready = False
+    async def controls():
+        nonlocal gate_w
+        while True:
+            message = await frame()
+            kind = message.get("type")
+            if kind == "stop":
+                if project_service is not None: project_service.stdin.close()
+                return 125
+            if kind == "project_fs_response" and read_only and project_service is not None:
+                payload=json.dumps(message["response"],separators=(",",":"),ensure_ascii=True).encode()+b"\n"
+                require(len(payload)<=2*1024*1024,"file response too large")
+                project_service.stdin.write(payload);await project_service.stdin.drain()
+            elif kind in ("input","eof"):
+                require(input_ready and child is not None,"native input before project ready")
+                if gate_w>=0:
+                    os.write(gate_w,b"x");os.close(gate_w);gate_w=-1
+                if kind=="input":
+                    payload=message["data"].encode();require(len(payload)<=1024*1024,"CLI input too large")
+                    child.stdin.write(payload);await child.stdin.drain()
+                else: child.stdin.close()
+            elif kind=="response":
+                pending=gateway.pending.get(message.get("id"))
+                if pending and not pending.done():pending.set_result(message)
+            else: raise ValueError("unknown guest control type")
+    # File service initialization itself issues lookups; pump before the native input gate.
+    control_task=asyncio.create_task(controls())
+    resources = []
+    tasks = [control_task]
     history = start.get("history")
     history_fd = None
-    if history:
-        work, _ = history_dirs(history["scope"],history["run"])
-        history_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    sandbox_name = "project-command" if start.get("executor") else start["carrier"]
-    if sandbox_name == "claude" or history:
-        libc_call("mount", b"tmpfs", b"/run", b"tmpfs", 0, b"mode=0755,size=8m")
-    if history_fd is not None:
-        os.mkdir("/run/project-history-view",0o700)
-        service = await asyncio.create_subprocess_exec("/usr/bin/python3","-I",str(Path(__file__).resolve()),"--history-service",str(history_fd),
-            pass_fds=(history_fd,), stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,cwd="/",env={"PATH":"/usr/bin:/bin"})
-        os.close(history_fd)
-        async with asyncio.timeout(6):
-            while not os.path.ismount("/run/project-history-view"):
-                require(service.returncode is None, "isolated history view unavailable")
-                await asyncio.sleep(0.02)
-    if sandbox_name == "claude":
-        os.mkdir("/run/project-fd-paths", 0o755)
-        fd_service = await asyncio.create_subprocess_exec("/usr/bin/python3", "-I", str(Path(__file__).resolve()), "--fd-path-service",
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/", env={"PATH": "/usr/bin:/bin"})
-        async with asyncio.timeout(5):
-            while not os.path.ismount("/run/project-fd-paths"):
-                require(fd_service.returncode is None, "isolated CLI path service unavailable")
-                await asyncio.sleep(0.02)
-    uid, gid = int(os.environ.get("SUDO_UID", 0)), int(os.environ.get("SUDO_GID", 0))
-    require(uid > 0 and gid > 0, "an unprivileged guest account must invoke sudo")
-    info_r, info_w = os.pipe()
-    gate_r, gate_w = os.pipe()
-    filter_fd = syscall_policy()
-    cmd = sandbox(sandbox_name, executable, args, env, info_w, gate_r, filter_fd, fd, bool(history))
-    # Bubblewrap is started without root privileges. It maps the guest user's UID for project IO.
-    # Require Yama's descendant restriction: the project's children may not ptrace/access parent memory.
-    require(int(Path("/proc/sys/kernel/yama/ptrace_scope").read_text()) >= 1, "ptrace restriction unavailable")
-    libc_call("prctl", 38, 1, 0, 0, 0)  # PR_SET_NO_NEW_PRIVS
-    child = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=subprocess.DEVNULL, cwd="/", env={"PATH": "/usr/bin:/bin"}, user=uid, group=gid,
-        extra_groups=[], pass_fds=(info_w, gate_r, filter_fd, fd))
-    os.close(filter_fd)
-    os.close(info_w)
-    os.close(gate_r)
     try:
+        if history:
+            work, _ = history_dirs(history["scope"],history["run"])
+            history_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        sandbox_name = "project-command" if start.get("executor") else start["carrier"]
+        if sandbox_name == "claude" or history or read_only:
+            libc_call("mount", b"tmpfs", b"/run", b"tmpfs", 0, b"mode=0755,size=8m")
+        if read_only:
+            os.mkdir("/run/project-readonly-view",0o700)
+            project_service=await asyncio.create_subprocess_exec("/usr/bin/python3","-I",str(Path(__file__).resolve()),"--project-readonly-service",
+                stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=subprocess.DEVNULL,cwd="/",env={"PATH":"/usr/bin:/bin"})
+            async def project_requests():
+                while line:=await project_service.stdout.readline():
+                    require(len(line)<=16384,"file request too large")
+                    message=json.loads(line)
+                    require(isinstance(message,dict) and message.get("op") in ("stat","list","open","read","close"),"invalid file request")
+                    emit({"type":"project_fs","request":message})
+                raise ValueError("read-only file view stopped")
+            resources.append(project_service)
+            fs_task=asyncio.create_task(project_requests())
+            tasks.append(fs_task)
+            guards=[control_task,fs_task]
+            async with asyncio.timeout(10):
+                await await_fuse_mount("/run/project-readonly-view",project_service,guards,"ReadOnlyProject",True)
+                fd=await guarded_preparation(asyncio.to_thread(os.open,"/run/project-readonly-view",os.O_PATH|os.O_DIRECTORY|os.O_NOFOLLOW),guards)
+        if history_fd is not None:
+            os.mkdir("/run/project-history-view",0o700)
+            service = await asyncio.create_subprocess_exec("/usr/bin/python3","-I",str(Path(__file__).resolve()),"--history-service",str(history_fd),
+                pass_fds=(history_fd,), stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,cwd="/",env={"PATH":"/usr/bin:/bin"})
+            resources.append(service)
+            os.close(history_fd)
+            history_fd=None
+            async with asyncio.timeout(6):
+                await await_fuse_mount("/run/project-history-view",service,[control_task],"History")
+        if sandbox_name == "claude":
+            os.mkdir("/run/project-fd-paths", 0o755)
+            fd_service = await asyncio.create_subprocess_exec("/usr/bin/python3", "-I", str(Path(__file__).resolve()), "--fd-path-service",
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/", env={"PATH": "/usr/bin:/bin"})
+            resources.append(fd_service)
+            async with asyncio.timeout(5):
+                await await_fuse_mount("/run/project-fd-paths",fd_service,[control_task],"project-fd-paths",True)
+        uid, gid = int(os.environ.get("SUDO_UID", 0)), int(os.environ.get("SUDO_GID", 0))
+        require(uid > 0 and gid > 0, "an unprivileged guest account must invoke sudo")
+        info_r, info_w = os.pipe()
+        gate_r, gate_w = os.pipe()
+        filter_fd = syscall_policy()
+        cmd = sandbox(sandbox_name, executable, args, env, info_w, gate_r, filter_fd, fd, bool(history), read_only)
+        # Bubblewrap is started without root privileges. It maps the guest user's UID for project IO.
+        # Require Yama's descendant restriction: the project's children may not ptrace/access parent memory.
+        require(int(Path("/proc/sys/kernel/yama/ptrace_scope").read_text()) >= 1, "ptrace restriction unavailable")
+        libc_call("prctl", 38, 1, 0, 0, 0)  # PR_SET_NO_NEW_PRIVS
+        child = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=subprocess.DEVNULL, cwd="/", env={"PATH": "/usr/bin:/bin"}, user=uid, group=gid,
+            extra_groups=[], pass_fds=(info_w, gate_r, filter_fd, fd))
+        resources.insert(0,child)
+        os.close(filter_fd)
+        os.close(info_w)
+        os.close(gate_r)
         # bwrap writes the info before waiting on --block-fd. It closes this fd after the report.
         def report():
             with os.fdopen(info_r, "rb") as stream:
                 return json.loads(stream.read(8192))
-        info = await asyncio.wait_for(asyncio.to_thread(report), 10)
+        guards=[control_task]+([fs_task] if read_only else [])
+        info = await asyncio.wait_for(guarded_preparation(asyncio.to_thread(report),guards),10)
         pid = info["child-pid"]
         require(type(pid) is int and pid > 1, "missing sandbox PID")
         if fd_service is not None or history:
             Path("/run/project-cli.pid").write_text(str(pid))
         pidfd = os.pidfd_open(pid)
-        await await_sandbox(pid, pidfd, fd, sandbox_name, executable, bool(history))
+        await guarded_preparation(await_sandbox(pid,pidfd,fd,sandbox_name,executable,bool(history),read_only),guards)
         gateway.peer = lambda port: socket_owner_pid(pid, pidfd, executable, port, gateway.port)
-        emit({"type": "ready", "gatewayOrigin": origin, "device": opts.device, "inode": opts.inode})
-        async def controls():
-            nonlocal gate_w
-            while True:
-                message = await frame()
-                kind = message.get("type")
-                if kind == "stop":
-                    return 125
-                if kind in ("input", "eof"):
-                    if gate_w >= 0:
-                        os.write(gate_w, b"x")
-                        os.close(gate_w)
-                        gate_w = -1
-                    if kind == "input":
-                        payload = message["data"].encode()
-                        require(len(payload) <= 1024 * 1024, "CLI input too large")
-                        child.stdin.write(payload)
-                        await child.stdin.drain()
-                    else:
-                        child.stdin.close()
-                elif kind == "response":
-                    pending = gateway.pending.get(message.get("id"))
-                    if pending and not pending.done():
-                        pending.set_result(message)
-                else:
-                    raise ValueError("unknown guest control type")
+        require(not control_task.done(),"execution stopped before project ready")
+        input_ready=True
+        emit({"type":"ready","gatewayOrigin":origin,"device":opts.device,"inode":opts.inode,
+              **({"projectAccess":start["projectAccess"],"readOnly":True} if read_only else {})})
         async def output():
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
             while raw := await child.stdout.read(32768):
@@ -765,20 +945,17 @@ async def supervise(opts, fd):
             if last:
                 emit({"type": "output", "data": last})
             return await child.wait()
-        control_task, output_task = asyncio.create_task(controls()), asyncio.create_task(output())
-        done, pending = await asyncio.wait([control_task, output_task], return_when=asyncio.FIRST_COMPLETED)
+        output_task = asyncio.create_task(output())
+        tasks.append(output_task)
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
+        if read_only and fs_task in done: fs_task.result()
         return output_task.result() if output_task in done else control_task.result()
     finally:
-        # bwrap treats EOF on --block-fd as permission to proceed. If no host input
-        # opened the gate, keep the fd intact until the kernel destroys this PID namespace.
-        server.close()
-        if child.returncode is None:
-            try:
-                child.kill()
-            except ProcessLookupError:
-                pass
+        if history_fd is not None:
+            os.close(history_fd)
+        await close_supervised_resources(server,resources,tasks)
 
 
 def main():
@@ -786,13 +963,15 @@ def main():
     parser.add_argument("--project", required=True)
     parser.add_argument("--device", type=int, required=True)
     parser.add_argument("--inode", type=int, required=True)
-    parser.add_argument("--marker", required=True)
+    parser.add_argument("--marker")
+    parser.add_argument("--read-only",action="store_true")
     parser.add_argument("--nonce", required=True)
     opts = parser.parse_args()
     require(sys.platform == "linux" and os.geteuid() == 0, "requires a privileged Linux guest initializer")
     # Mark NEWPID before fork so this exact child is PID 1, observable with waitpid.
     libc_call("unshare", 0x20000000 | 0x40000000 | 0x00020000 | 0x08000000 | 0x04000000)
-    fd = directory_fd(opts)
+    require(opts.read_only or opts.marker,"missing project identity protocol")
+    fd = None if opts.read_only else directory_fd(opts)
     parent_fd = os.pidfd_open(os.getpid())
     pid = os.fork()
     if not pid:
@@ -800,14 +979,20 @@ def main():
             libc_call("prctl", 1, signal.SIGKILL, 0, 0, 0)
             require(not select.select([parent_fd], [], [], 0)[0], "initializer exited before supervision started")
             os.close(parent_fd)
-            code = asyncio.run(supervise(opts, fd))
+            # asyncio.run waits for default-executor threads during shutdown.
+            # A stuck FUSE syscall cannot be cancelled as a Python thread. This
+            # loop is exclusive to namespace PID 1 and ends with os._exit below;
+            # the kernel then kills/reaps its tasks before the outer waitpid.
+            loop=asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            code=loop.run_until_complete(supervise(opts,fd))
         except Exception as error:
             site = traceback.extract_tb(error.__traceback__)[-1]
             emit({"type": "error", "reason": str(error)[:256], "site": f"{site.name}:{site.lineno}"})
             code = 125
         os._exit(code if 0 <= code <= 255 else 125)
     os.close(parent_fd)
-    os.close(fd)
+    if fd is not None: os.close(fd)
     def stop(*_):
         try:
             os.kill(pid, signal.SIGKILL)
@@ -829,6 +1014,8 @@ if __name__ == "__main__":
         elif len(sys.argv) == 9 and sys.argv[1] == "--history":
             require(os.geteuid() == 0, "requires guest administrator")
             print(json.dumps(history_command(*sys.argv[2:]), ensure_ascii=False, separators=(",", ":")))
+        elif sys.argv[1:] == ["--project-readonly-service"]:
+            serve_project_readonly_fs()
         elif sys.argv[1:] == ["--fd-path-service"]:
             serve_fd_names()
         else:

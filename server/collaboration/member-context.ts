@@ -67,7 +67,11 @@ export function freezeMemberContext(store:CollaborationStore, member:RoomMemberI
   if (mode==='private' && !preparation && factors.length===0) return;
   const obligations = statementSourceId ? [] : store.obligations.list(member.conversationId)
     .filter(o => o.owner.instanceId===member.id && o.owner.generation===member.generation && o.state!=='cancelled' && o.state!=='delivered')
-    .map(o => ({id:o.id,revision:o.revision,goal:o.goal,state:o.state,...(o.wait && o.state==='waiting' && {wait:o.wait.condition})}));
+    .map(o => ({id:o.id,revision:o.revision,goal:o.goal,state:o.state,
+      ...(mode==='public' && !scope && !statement && source.progressPolicy==='adaptive-v1' &&
+        o.currentSourceId===source.id && o.parentId && o.reviewOrigin && o.version &&
+        {reportBinding:{obligationId:o.id,version:o.version}}),
+      ...(o.wait && o.state==='waiting' && {wait:o.wait.condition})}));
   if (!statement && !preparation && factors.length === 0 && obligations.length === 0) return;
   return {mode,...(statementSourceId && {statementSourceId}),...(statement && {publicStatement:true as const}),instanceId:member.id,generation:member.generation,cutoff:cutoff!,factors,obligations};
 }

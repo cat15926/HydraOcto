@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PreviewHttpResponse, ProjectServiceRequest } from '../../shared/project-preview.js';
-import { acquireProjectVm } from './project-vm-mount.js';
+import { acquireProjectVm, ProjectVmBusyBeforeAcquire, type ProjectVmAcquireSettlement } from './project-vm-mount.js';
 import type { ProjectVm } from './project-vm.js';
 
 function program() {
@@ -16,13 +16,14 @@ export async function runProjectService(vm:ProjectVm, roots:string[], hasWriter:
   const {signal,grant}=request;
   const deadline=Date.now()+240_000;
   const check=()=>{signal.throwIfAborted();request.verify();};
-  let lease;
+  let lease, acquisition:ProjectVmAcquireSettlement='not_acquired';
+  try {
   while (!lease) {
     check();
     if (!hasWriter()) {
-      try { lease=await acquireProjectVm(vm,grant,signal,roots); }
+      try { acquisition='unknown';lease=await acquireProjectVm(vm,grant,signal,roots,undefined,state=>{acquisition=state;}); }
       catch(e) {
-        if (!(e instanceof Error) || !e.message.includes('正在使用或上次退出待核查')) throw e;
+        if (!(e instanceof ProjectVmBusyBeforeAcquire)) throw e;
       }
     }
     if (!lease) {
@@ -30,13 +31,15 @@ export async function runProjectService(vm:ProjectVm, roots:string[], hasWriter:
       await delay(350,undefined,{signal});
     }
   }
-  let sent=false, confirmed=false;
+  } catch(error) { request.teardown?.((acquisition as ProjectVmAcquireSettlement)!=='unknown');throw error; }
+  let sent=false, confirmed=false, spawnAttempted=false, spawnStarted=false, closeObserved=false;
   try {
     check();
     vm=lease.vm;
     const child=spawn(vm.lima,['shell','--workdir=/','--shell=/bin/sh','--preserve-env=false','--reconnect=false',vm.instance,'--',
       '/usr/bin/python3','-I','-c',program(),vm.bootId,vm.guestDevice,vm.guestInode,vm.runnerSha256],{
       cwd:'/',env:{PATH:'/usr/bin:/bin:/usr/sbin:/sbin',HOME:homedir(),LIMA_HOME:vm.limaHome},stdio:'pipe'});
+    spawnAttempted=true;child.once('spawn',()=>{spawnStarted=true;});
     const pending=new Map<string,{resolve:(r:PreviewHttpResponse)=>void;reject:(e:Error)=>void}>();
     await new Promise<void>((resolve,reject)=>{
       let buffer='',failure:Error|undefined,killTimer:NodeJS.Timeout|undefined;
@@ -58,6 +61,7 @@ export async function runProjectService(vm:ProjectVm, roots:string[], hasWriter:
       child.stderr.resume();child.stdin.on('error',()=>stop());
       child.on('error',e=>{failure=e;});
       child.once('close',code=>{
+        closeObserved=true;
         confirmed=confirmed && code===0 && !buffer.length;
         cleanup();
         if(failure) reject(failure);
@@ -95,5 +99,12 @@ export async function runProjectService(vm:ProjectVm, roots:string[], hasWriter:
       });
       if(signal.aborted) abort();
     });
-  } finally {await lease.release(!sent || confirmed);}
+  } finally {
+    let safe=false;
+    // Sending the service command is not proof that a spawned remote preparation exited.
+    // Use the same exact no-start/exit fact for both lease release and the manager receipt.
+    const executionSettled=confirmed || !spawnAttempted || (!spawnStarted && closeObserved);
+    try { await lease.release(executionSettled); safe=executionSettled && lease.release.confirmed(); }
+    finally { request.teardown?.(safe); }
+  }
 }

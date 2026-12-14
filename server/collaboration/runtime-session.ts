@@ -1,5 +1,4 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import {runHostProbe, type HostProbeScope} from './host-probe.js';
 import { realpath, stat, readFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -7,19 +6,18 @@ import { projectAccountFingerprint, verifiedProjectCodexHome } from './official-
 import { delimiter, isAbsolute, join, resolve, posix } from 'node:path';
 import type { NativeSessionIdentity, RuntimeRequest } from '../../shared/collaboration.js';
 import { digest } from './continuity.js';
-import { cliApiSettings, cliEnv, JsonProcess } from './runtime-common.js';
+import { cliApiSettings, cliEnv, JsonProcess, RuntimeOutcomeUnknown } from './runtime-common.js';
 import type { ProjectVm } from './project-vm.js';
 import { verifyWorkspace } from './workbench.js';
 import { initializeCodex, isolatedCodexArgs } from './runtime-codex.js';
-const exec = promisify(execFile);
-type SessionRequest = Pick<RuntimeRequest, 'member' | 'account' | 'cwd'>;
+type SessionRequest = Pick<RuntimeRequest, 'member' | 'account' | 'cwd'> & HostProbeScope;
 
 /** This identity describes the guest backend and the selected host API credential. Guest boot IDs
  * are transport fences and change on an authorized remount of the same physical project. */
 export function describeProjectSession(input: SessionRequest & Pick<RuntimeRequest,'projectWork'|'projectContinuity'|'workspaceGrant'>, vm?: ProjectVm): NativeSessionIdentity {
   const grant = input.workspaceGrant, carrier = input.member.carrier;
   if (!input.projectWork || !input.projectContinuity || vm?.historyProtocol !== 'project-session-history-v1' ||
-      !grant || grant.mode !== 'project-work' || input.cwd !== grant.path || !grant.memberIds?.includes(input.member.id) ||
+      !grant || (grant.mode !== 'project-work' && grant.mode !== 'project-read-only') || input.cwd !== grant.path || !grant.memberIds?.includes(input.member.id) ||
       !['codex-app-server','claude-cli'].includes(carrier) || input.account.auth !== 'api') {
     return {supported:false,reason:'当前项目执行器只支持从新会话开始。'};
   }
@@ -29,6 +27,7 @@ export function describeProjectSession(input: SessionRequest & Pick<RuntimeReque
     verifyWorkspace(grant);
     const {key,baseUrl} = cliApiSettings(input);
     const fingerprint = digest({protocol:vm.historyProtocol,instance:vm.instance,limaHome:vm.limaHome,runner:vm.runnerSha256,
+      ...(grant.mode==='project-read-only'?{access:grant.mode,readOnlyProtocol:vm.readOnlyProtocol,grantRevision:grant.revision}:{}),
       cli,carrier,credential:key,account:input.account.id,baseUrl,workspace:[grant.path,grant.device,grant.inode]});
     return {supported:true,fingerprint,version:`CLI SHA256 ${cli.slice(0,12)}`,reason:'已核对项目执行器、CLI、认证身份与授权目录。'};
   } catch { return {supported:false,reason:'项目目录、模型或认证配置无法核验。'}; }
@@ -44,7 +43,7 @@ export async function projectSessionIdentity(input: Parameters<typeof describePr
   }
   const grant = input.workspaceGrant;
   if (!input.projectWork || !input.projectContinuity || input.account.auth !== 'cli' || input.member.carrier !== 'codex-app-server' ||
-      !grant || grant.mode !== 'project-work' || grant.path !== input.cwd || !grant.memberIds?.includes(input.member.id) ||
+      !grant || (grant.mode !== 'project-work' && grant.mode !== 'project-read-only') || grant.path !== input.cwd || !grant.memberIds?.includes(input.member.id) ||
       !vm?.officialExecutors?.includes('codex-app-server')) {
     return {supported:false, reason:'项目专用登录需要已授权的 Codex 项目执行器。'};
   }
@@ -53,8 +52,8 @@ export async function projectSessionIdentity(input: Parameters<typeof describePr
     verifyWorkspace(grant);
     const home = verifiedProjectCodexHome(grant.path);
     const env = {...cliEnv(), CODEX_HOME:home, CODEX_SQLITE_HOME:scratch};
-    const args = await isolatedCodexArgs(command,scratch,env,{stateArgs:['-c',`sqlite_home=${JSON.stringify(scratch)}`]});
-    const proc = new JsonProcess(command,args,{env,cwd:scratch});
+    const args = await isolatedCodexArgs(command,scratch,env,{stateArgs:['-c',`sqlite_home=${JSON.stringify(scratch)}`],signal:input.signal,lifecycle:input.executionLifecycle});
+    const proc = new JsonProcess(command,args,{env,cwd:scratch,lifecycle:input.executionLifecycle,resourceKind:'host'});
     const timer = setTimeout(()=>proc.kill('SIGKILL'),8000);
     let account: string | undefined;
     try {
@@ -62,11 +61,12 @@ export async function projectSessionIdentity(input: Parameters<typeof describePr
       account = projectAccountFingerprint(await proc.call('account/read',{refreshToken:false}));
     } finally { clearTimeout(timer); await proc.stop(); }
     if (!account) return {supported:false,reason:'请先为「Codex 项目专用登录」完成官方登录并核对工作区身份。'};
-    const version = (await exec(command,['--version'],{env,timeout:6000,maxBuffer:64000})).stdout.trim().slice(0,160);
+    const version = (await runHostProbe(command,['--version'],{env,timeout:6000,maxBuffer:64000},input)).stdout.trim().slice(0,160);
     const fingerprint = digest(['official-project-history-v1',await fileIdentity(home),account,version,vm.instance,vm.limaHome,
-      vm.runnerSha256,vm.carriers['codex-app-server'],grant.path,grant.device,grant.inode]);
+      vm.runnerSha256,vm.carriers['codex-app-server'],grant.path,grant.device,grant.inode,
+      ...(grant.mode==='project-read-only'?[grant.mode,grant.revision,vm.readOnlyProtocol]:[])]);
     return {supported:true,version,fingerprint,projectAccountFingerprint:account,reason:'已核对项目专用登录、工作区身份和执行器。'};
-  } catch { return {supported:false,reason:'无法核验项目专用登录。请检查专用目录并用官方流程登录。'}; }
+  } catch (error) { if(error instanceof RuntimeOutcomeUnknown)throw error;input.signal?.throwIfAborted();return {supported:false,reason:'无法核验项目专用登录。请检查专用目录并用官方流程登录。'}; }
   finally { await rm(scratch,{recursive:true,force:true}); }
 }
 
@@ -79,7 +79,7 @@ export async function describeNativeSession(input: SessionRequest, command: stri
   if (input.member.carrier.endsWith('-api')) return { supported: false, reason: 'API 直连没有可续接的原生会话。' };
   try {
     const env = cliEnv();
-    const version = (await exec(command, ['--version'], { env, timeout: 6000, maxBuffer: 64_000 })).stdout.trim().slice(0, 160);
+    const version = (await runHostProbe(command, ['--version'], { env, timeout: 6000, maxBuffer: 64_000 },input)).stdout.trim().slice(0, 160);
     let executable = command;
     if (!isAbsolute(command)) for (const dir of (env.PATH ?? '').split(delimiter)) { try { const p = await realpath(join(dir, command)); if ((await stat(p)).isFile()) { executable = p; break; } } catch { /* next PATH entry */ } }
     let authentication: unknown;
@@ -89,7 +89,7 @@ export async function describeNativeSession(input: SessionRequest, command: stri
       if (!key?.trim()) return { supported: false, version, reason: '所选 API 凭据不可用。' };
       authentication = digest({ credential: key, provider: input.account.provider, endpoint: input.account.baseUrl });
     } else if (input.member.carrier === 'codex-app-server') {
-      const proc = new JsonProcess(command, await isolatedCodexArgs(command, input.cwd), { cwd: input.cwd, env });
+      const proc = new JsonProcess(command, await isolatedCodexArgs(command, input.cwd,env,{signal:input.signal,lifecycle:input.executionLifecycle}), { cwd: input.cwd, env,lifecycle:input.executionLifecycle,resourceKind:'host' });
       const timer = setTimeout(() => proc.kill('SIGKILL'), 6000); timer.unref();
       try {
         await initializeCodex(proc);
@@ -112,7 +112,7 @@ export async function describeNativeSession(input: SessionRequest, command: stri
         }
       } finally { clearTimeout(timer); await proc.stop(); }
     } else {
-      const status = JSON.parse((await exec(command, ['auth', 'status', '--json'], { env, timeout: 6000, maxBuffer: 64_000 })).stdout);
+      const status = JSON.parse((await runHostProbe(command, ['auth', 'status', '--json'], { env, timeout: 6000, maxBuffer: 64_000 },input)).stdout);
       if (!status.loggedIn || typeof status.email !== 'string' || !status.email || !['oauth_token', 'claude.ai', 'oauth', 'claudeAi'].includes(status.authMethod)) return { supported: false, version, reason: '官方账户未提供可核验身份，使用新会话。' };
       authentication = digest({ email: status.email, method: status.authMethod, orgId: status.orgId, accountUuid: status.accountUuid });
     }
@@ -121,7 +121,7 @@ export async function describeNativeSession(input: SessionRequest, command: stri
       workspace: await fileIdentity(input.cwd), config: await fileIdentity(configRoot),
       codexConfig: input.member.carrier === 'codex-app-server' ? await fileIdentity(join(configRoot, 'config.toml')) : undefined,
       policy: 'readonly-native-continuity-v1' }), reason: '本机运行版本、目录与认证身份已核对。' };
-  } catch { return { supported: false, reason: '原生身份探测不可用，本轮不复用历史会话。' }; }
+  } catch (error) { if(error instanceof RuntimeOutcomeUnknown)throw error;input.signal?.throwIfAborted();return { supported: false, reason: '原生身份探测不可用，本轮不复用历史会话。' }; }
 }
 
 interface TranscriptRecord { uuid: string; parentUuid?: string; sessionId: string; cwd?: string; type: string; isSidechain?: boolean; message?: { content?: unknown } }

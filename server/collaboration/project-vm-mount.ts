@@ -1,24 +1,24 @@
-import { execFile } from 'node:child_process';
+import {runHostProbe} from './host-probe.js';
+import {RuntimeOutcomeUnknown} from './runtime-common.js';
+import type {ExecutionLifecycle} from '../../shared/execution-lifecycle.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { constants, existsSync, realpathSync, statSync } from 'node:fs';
 import { lstat, open, readFile, rename, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
 import type { WorkspaceGrant } from '../../shared/collaboration.js';
 import { canonical } from '../store.js';
 import type { ProjectVm } from './project-vm.js';
 import { verifyWorkspace } from './workbench.js';
 
-const exec = promisify(execFile);
-export type ProjectVmRegistration = Pick<ProjectVm,'lima'|'limaHome'|'instance'|'runnerSha256'|'carriers'|'manageMount'|'historyProtocol'|'officialExecutors'>;
+export type ProjectVmRegistration = Pick<ProjectVm,'lima'|'limaHome'|'instance'|'runnerSha256'|'carriers'|'manageMount'|'historyProtocol'|'officialExecutors'|'readOnlyProtocol'>;
 type MountState = Pick<ProjectVm,'bootId'|'hostRoot'|'device'|'inode'|'guestDevice'|'guestInode'>;
 const contains = (parent: string, child: string) => {
   const rel = relative(parent, child);
   return !rel || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
 };
 function safeRoot(vm: ProjectVmRegistration, grant: WorkspaceGrant, privateRoots: readonly string[]) {
-  if (grant.mode !== 'project-work' || !grant.conversationId || !grant.memberIds?.length || !isAbsolute(grant.path) || contains(grant.path, realpathSync(homedir()))) return false;
+  if ((grant.mode !== 'project-work' && grant.mode !== 'project-read-only') || !grant.conversationId || !grant.memberIds?.length || !isAbsolute(grant.path) || contains(grant.path, realpathSync(homedir()))) return false;
   verifyWorkspace(grant);
   const protectedPaths = [vm.limaHome, dirname(dirname(vm.lima)), ...privateRoots];
   return protectedPaths.every(root => {
@@ -110,7 +110,13 @@ if roots!=['/mnt/project']: raise SystemExit('unexpected guest mounts')
 s=os.stat('/mnt/project')
 print(json.dumps(dict(boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),device=str(s.st_dev),inode=str(s.st_ino),runner=digest(runner),binaries=[digest(p) for p in bins])))`;
 
-async function lockVm(vm: ProjectVmRegistration) {
+export class ProjectVmBusyBeforeAcquire extends Error {
+  constructor() { super('项目虚拟机正在使用或上次退出待核查。');this.name='ProjectVmBusyBeforeAcquire'; }
+}
+
+export type ProjectVmAcquireSettlement = 'not_acquired'|'released'|'unknown';
+async function lockVm(vm: ProjectVmRegistration,onSettlement?:(state:ProjectVmAcquireSettlement)=>void) {
+  try {
   if (!/^[a-z0-9][a-z0-9-]{0,48}$/.test(vm.instance) || vm.limaHome !== realpathSync(vm.limaHome) || vm.lima !== realpathSync(vm.lima))
     throw new Error('项目虚拟机登记路径无效。');
   const instanceDir = join(vm.limaHome,vm.instance);
@@ -118,26 +124,33 @@ async function lockVm(vm: ProjectVmRegistration) {
     const dir = await lstat(path);
     if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o077)) throw new Error('虚拟机必须位于当前用户的私有实例目录。');
   }
+  } catch(error) {onSettlement?.('not_acquired');throw error;}
   const lockPath = settingsFile(vm,'.lock'), token = randomUUID();
   let lock;
   try { lock = await open(lockPath,'wx',0o600); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('项目虚拟机正在使用或上次退出待核查。'); throw e; }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === 'EEXIST') {onSettlement?.('not_acquired');throw new ProjectVmBusyBeforeAcquire();} onSettlement?.('unknown');throw e; }
+  try {
   try { await lock.writeFile(token); await lock.sync(); } finally { await lock.close(); }
   const parent = await open(vm.limaHome, 'r');
   try { await parent.sync(); } finally { await parent.close(); }
-  let released = false;
+  } catch(error) {onSettlement?.('unknown');throw error;}
+  let released = false, releaseConfirmed=false;
   async function release(safe: boolean) {
     if (released) return;
     released = true;
-    if (safe && await privateFile(lockPath) === token) await unlink(lockPath);
+    if (safe && await privateFile(lockPath) === token) {
+      await unlink(lockPath);
+      const parent=await open(vm.limaHome,'r');try{await parent.sync();}finally{await parent.close();}
+      releaseConfirmed=true;
+    }
   }
-  return release;
+  return Object.assign(release,{confirmed:()=>releaseConfirmed});
 }
-function vmCommands(vm: ProjectVmRegistration, signal: AbortSignal) {
+function vmCommands(vm: ProjectVmRegistration, signal: AbortSignal,executionLifecycle?:ExecutionLifecycle) {
   const instanceDir = join(vm.limaHome,vm.instance);
   const env = {LIMA_HOME:vm.limaHome, HOME:homedir(), PATH:'/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL:'C'};
   const command = async (args: string[], timeout = 30000) => {
-    const {stdout} = await exec(vm.lima,args,{env,cwd:'/',timeout,signal,maxBuffer:512*1024});
+    const {stdout} = await runHostProbe(vm.lima,args,{env,cwd:'/',timeout,signal,maxBuffer:512*1024,remote:args[0]==='shell'||args[0]==='start'||args[0]==='stop'},{signal,executionLifecycle});
     return stdout.trim();
   };
   async function instance(expected: 'Running'|'Stopped', path: string) {
@@ -169,16 +182,20 @@ export async function inspectProjectVmForRegistration(vm: ProjectVmRegistration,
     const registered: ProjectVm = {...vm, hostRoot:grant.path,device:grant.device,inode:grant.inode,...observed};
     if (existsSync(settingsFile(vm,'.json'))) throw new Error('此实例已有受管挂载记录，请沿用该登记并核验其状态。');
     return {vm:registered,release};
-  } catch (e) { await release(true); throw e; }
+  } catch (e) { await release(!(e instanceof RuntimeOutcomeUnknown)); throw e; }
 }
 
-export async function acquireProjectVm(vm: ProjectVm, grant: WorkspaceGrant, signal: AbortSignal, privateRoots: readonly string[] = []) {
+export async function acquireProjectVm(vm: ProjectVm, grant: WorkspaceGrant, signal: AbortSignal, privateRoots: readonly string[] = [],executionLifecycle?:ExecutionLifecycle,onSettlement?:(state:ProjectVmAcquireSettlement)=>void) {
+  let enteredLock=false,release:Awaited<ReturnType<typeof lockVm>>;
+  try {
   signal.throwIfAborted();
   if (!safeRoot(vm,grant,privateRoots)) throw new Error('项目目录与平台、运行器或私有数据重叠。');
-  const release = await lockVm(vm);
+  if(grant.mode==='project-read-only'&&vm.readOnlyProtocol!=='project-fs-ro-v1')throw new Error('此实例尚未验证原生只读文件服务。');
+  enteredLock=true;release=await lockVm(vm,onSettlement);
+  }catch(error){if(!enteredLock)onSettlement?.('not_acquired');throw error;}
   let uncertain = false;
   const instanceDir = join(vm.limaHome,vm.instance);
-  const {command,instance,inspect} = vmCommands(vm,signal);
+  const {command,instance,inspect} = vmCommands(vm,signal,executionLifecycle);
   const yaml = join(instanceDir,'lima.yaml');
   const registration = createHash('sha256').update(canonical({...metadata(vm),instance:vm.instance,lima:vm.lima,limaHome:vm.limaHome,runner:vm.runnerSha256,carriers:vm.carriers})).digest('hex');
   try {
@@ -190,7 +207,8 @@ export async function acquireProjectVm(vm: ProjectVm, grant: WorkspaceGrant, sig
     await instance('Running',state.hostRoot);
     const observed = await inspect();
     if (observed.bootId !== state.bootId || observed.guestDevice !== state.guestDevice || observed.guestInode !== state.guestInode) throw new Error('原实例启动身份或挂载身份已改变。');
-    if (same) return {vm:{...vm,...state},release};
+    // RO reads through a per-invocation host FD service; it never rebinds the outer virtiofs root.
+    if (same || grant.mode==='project-read-only') return {vm:{...vm,...state},release};
     for (const config of ['override.yaml','default.yaml']) if (existsSync(join(vm.limaHome,'_config',config))) throw new Error('专用实例不能继承额外宿主配置。');
     const file = await lstat(yaml);
     if (!file.isFile() || file.nlink !== 1 || file.uid !== process.getuid?.() || (file.mode & 0o022) || file.size > 32768) throw new Error('实例配置文件不可信。');
@@ -218,5 +236,9 @@ export async function acquireProjectVm(vm: ProjectVm, grant: WorkspaceGrant, sig
     const mountState: MountState = { ...current, hostRoot:grant.path, device:grant.device, inode:grant.inode };
     await atomicWrite(settingsFile(vm,'.json'),JSON.stringify({identity:registration,mount:mountState}));
     return {vm:{...vm,...mountState},release};
-  } catch (e) { await release(!uncertain); throw e; }
+  } catch (e) {
+    try {await release(!uncertain&&!(e instanceof RuntimeOutcomeUnknown));}
+    catch(error){onSettlement?.('unknown');throw error;}
+    onSettlement?.(release.confirmed()?'released':'unknown');throw e;
+  }
 }

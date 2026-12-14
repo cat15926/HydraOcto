@@ -27,7 +27,7 @@ test('upgrading schema 16 preserves old input and authority, new contracts bind 
     owner.close();
     owner=new Store(file);
     store=new CollaborationStore(owner);
-    assert.equal(owner.db.prepare('SELECT version FROM cc_schema').get()?.version,18);
+    assert.equal(owner.db.prepare('SELECT version FROM cc_schema').get()?.version,22);
     assert.deepEqual(historical(),before);
     assert.deepEqual(store.prepareInput(run.id),frozen);
     assert.deepEqual(store.obligations.opinions.list(room.id),[]);

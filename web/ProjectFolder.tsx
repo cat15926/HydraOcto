@@ -3,6 +3,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CollaborationBootstrap, ConfigurationPreview, ConversationDetail, ProjectCapability, ProjectIntent, WorkspaceGrant } from '../shared/collaboration';
 import type { WorkbenchCommand } from './WorkbenchPanel';
 import { WorkspaceIcon } from './WorkspaceIcon';
+import { ProjectPermissions } from './ProjectPermissions';
+import { projectPermissionLabel } from './project-permissions-state';
 
 export type DirectoryChoice = { id: string; path?: string; defaultWorkspace?: boolean };
 
@@ -42,13 +44,15 @@ function memberAccess(data: CollaborationBootstrap, id: string, preview?: Projec
     : reason };
 }
 
-export function ProjectFolder({ detail, data, command, refresh, visible, intent, onResolved, choice, permissionsOnly, onApplied, onBusy }: {
+export function ProjectFolder({ detail, data, command, refresh, visible, intent, onResolved, choice, permissionsOnly, onApplied, onBusy, onActivity, onService }: {
   detail: ConversationDetail; data: CollaborationBootstrap; command: WorkbenchCommand; refresh: () => Promise<void>;
   visible: boolean; intent?: ProjectIntent; onResolved?: () => void;
-  choice?: DirectoryChoice; permissionsOnly?: boolean; onApplied?: () => void; onBusy?: (busy: boolean) => void;
+  choice?: DirectoryChoice; permissionsOnly?: boolean; onApplied?: () => void; onBusy?: (busy: boolean) => void; onActivity?: () => void; onService?: () => void;
 }) {
   const c = detail.conversation, grant = c.workspaceGrant;
   const base = '/api/conversations/' + encodeURIComponent(c.id);
+  const [advanced, setAdvanced] = useState(false);
+  const advancedPanel = useRef<HTMLElement>(null);
   const [preview, setPreview] = useState<ConfigurationPreview>();
   const [revokeAt, setRevokeAt] = useState<number>();
   const [busy, setBusy] = useState<'pick' | 'preview' | 'apply' | 'decision' | 'login'>();
@@ -68,7 +72,7 @@ export function ProjectFolder({ detail, data, command, refresh, visible, intent,
   const readonly = !!c.archivedAt || !!c.deletedAt;
   const memberName = (id: string) => data.members.find(m => m.id === id)?.name ?? id;
   const names = (ids: string[]) => ids.map(memberName).join('、');
-  const workMembers = grant?.mode === 'project-work' ? grant.memberIds ?? [] : [];
+  const workMembers = grant && grant.mode !== 'read-only' ? grant.memberIds ?? [] : [];
   const previewRows = (selected?.memberIds ?? preview?.affectedMemberIds ?? []).map(id =>
     memberAccess(data, id, preview?.projectCapabilities?.find(row => row.memberId === id) ?? { memberId: id, available: false }));
   const blocked = !!intent && !!working && intent.memberIds.some(id => !previewRows.some(row => row.id === id && row.available));
@@ -190,14 +194,16 @@ export function ProjectFolder({ detail, data, command, refresh, visible, intent,
       </li>)}</ul>;
   }
   const readyNames = names(previewRows.filter(row => row.available).map(row => row.id));
-  return <section className={intent ? 'cc-project-intent cc-project-picker' : 'cc-workbench cc-project-picker'} aria-label={intent ? '等待授权的项目委托' : '项目文件夹'}>
+  if (permissionsOnly && !advanced) return <ProjectPermissions key={c.id} detail={detail} data={data} command={command} refresh={refresh} onActivity={onActivity} onService={onService} onAdvanced={() => { setAdvanced(true); requestAnimationFrame(() => advancedPanel.current?.querySelector<HTMLButtonElement>('button')?.focus({preventScroll:true})); }} />;
+  return <section ref={advancedPanel} className={intent ? 'cc-project-intent cc-project-picker' : 'cc-workbench cc-project-picker'} aria-label={intent ? '等待授权的项目委托' : '项目文件夹'}>
     {intent ? <>
       <div className="cc-project-intent-heading"><WorkspaceIcon name="folder" /><h3>{intent.origin ? `${memberName(intent.origin.memberId)} 建议继续项目工作` : '为这条委托确认项目'}</h3></div>
       <blockquote>{intent.content}</blockquote>
+      {intent.responsibilityGuard==='required-v1'&&<p className="cc-project-guard-note"><strong>责任保障 · 已选择</strong><span>确认项目或按只读咨询发送后，平台会在成员执行前登记责任；放弃委托则不派发。</span></p>}
       <p className="cc-note">{intent.origin ? waitingForExit ? '正在等待原执行确认退出。期间可以继续聊天，也可以放弃这一步。' : '原执行已退出。确认后，由原成员只执行上面建议的下一步。' : `确认后交给 ${names(intent.memberIds)}。选择文件夹期间可以继续聊天。`}</p>
     </> : <>
-      <h3>{permissionsOnly ? '项目权限' : '项目文件夹'}</h3>
-      <div className="cc-project-current"><span className="cc-project-symbol"><WorkspaceIcon name="folder" /></span><div><small>当前工作区</small><strong>{grant ? basename(grant.path) : '默认工作区'}</strong></div><small>{grant?.mode === 'project-work' ? '已授权项目工作' : '只读'}</small></div>
+      {permissionsOnly && <button className="cc-text-button" type="button" onClick={() => { const parent = advancedPanel.current?.parentElement; setAdvanced(false); requestAnimationFrame(() => parent?.querySelector<HTMLInputElement>('[data-project-permissions] input:checked')?.focus({preventScroll:true})); }}>返回项目权限</button>}<h3>{permissionsOnly ? '更多项目授权' : '项目文件夹'}</h3>
+      <div className="cc-project-current"><span className="cc-project-symbol"><WorkspaceIcon name="folder" /></span><div><small>当前工作区</small><strong>{grant ? basename(grant.path) : '默认工作区'}</strong></div><small>{projectPermissionLabel(grant?.mode)}</small></div>
       {grant ? <code className="cc-project-path">{grant.path}</code> : <details className="cc-project-location"><summary>查看默认目录</summary><code>{data.workspace}</code></details>}
       {grant?.mode === 'project-work' && <details className="cc-project-location"><summary>已授权成员 · {workMembers.length}</summary>{membersList(workMembers.map(id => c.memberIds.includes(id) ? memberAccess(data, id) : { id, available: false, reason: '已移出会话' }))}</details>}
       {grant?.nativeFileApprovals && <p className="cc-note">文件和命令确认已开启</p>}

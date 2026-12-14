@@ -1,12 +1,13 @@
+import {isNativeProjectReadOnly} from './native-project-access.js';
+import { runtimeLifecycle } from './execution-runtime-close.js';
 import { codexInput } from './runtime-images.js';
 import type { AppendObservation, InputHandoff, RuntimeRequest, RuntimeResult } from '../../shared/collaboration.js';
-import { execFile } from 'node:child_process';
+import {runHostProbe,type HostProbeScope} from './host-probe.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
-import { promisify } from 'node:util';
-import { cliApiSettings, cliEnv, executeTool, JsonProcess, RuntimeProtocolError, runtimeTools, type Json } from './runtime-common.js';
+import { cliApiSettings, cliEnv, executeTool, JsonProcess, RuntimeProtocolError, RuntimeOutcomeUnknown, runtimeToolErrorText, runtimeTools, type Json } from './runtime-common.js';
 import { gatewayPlaceholder, guestProject, type ProjectCli } from './project-vm.js';
 import { nativePermissionTarget } from './native-permission-target.js';
 import { NativeFileApprovals, codexFileChange } from './native-file-approval.js';
@@ -42,19 +43,19 @@ function projectToolReceipt(item: Json): boolean {
   return true;
 }
 /** Local protocol discovery only: no thread creation, login refresh, or model invocation. */
-export function supportsCodexAppend(command: string): Promise<boolean> {
-  let cached = appendSupport.get(command);
+export function supportsCodexAppend(command: string, scope:HostProbeScope={}): Promise<boolean> {
+  let cached = scope.executionLifecycle ? undefined : appendSupport.get(command);
   if (!cached) {
     cached = (async () => {
       const dir = await mkdtemp(join(tmpdir(), 'multi-agent-codex-schema-'));
       try {
-        await promisify(execFile)(command, ['app-server', 'generate-json-schema', '--out', dir], { env: cliEnv(), timeout: 8000, maxBuffer: 64000 });
+        await runHostProbe(command, ['app-server', 'generate-json-schema', '--out', dir], { env: cliEnv(), timeout: 8000, maxBuffer: 64000 },scope);
         const params = JSON.parse(await readFile(join(dir, 'v2/TurnSteerParams.json'), 'utf8')), result = JSON.parse(await readFile(join(dir, 'v2/TurnSteerResponse.json'), 'utf8'));
         const history = JSON.parse(await readFile(join(dir, 'v2/ThreadReadResponse.json'), 'utf8'));
         return ['threadId', 'expectedTurnId', 'input'].every(k => params.required?.includes(k)) && !!params.properties?.clientUserMessageId && result.required?.includes('turnId') === true && history.definitions?.ThreadItem?.oneOf?.some((i: Json) => i.properties?.type?.enum?.includes('userMessage') && !!i.properties?.clientId) === true;
-      } catch { return false; }
+      } catch (error) { if(error instanceof RuntimeOutcomeUnknown)throw error;scope.signal?.throwIfAborted();return false; }
       finally { await rm(dir, { recursive: true, force: true }); }
-    })(); appendSupport.set(command, cached);
+    })(); if(!scope.executionLifecycle)appendSupport.set(command, cached);
   }
   return cached;
 }
@@ -72,6 +73,7 @@ export async function initializeCodex(process: JsonProcess) {
  * An empty map is insufficient: Codex merges maps with user/project config. No config file is edited.
  */
 interface DiscoveryOptions {
+  lifecycle?:RuntimeRequest['executionLifecycle'];
   signal?: AbortSignal;
   timeoutMs?: number;
   stateArgs?: string[];
@@ -83,7 +85,7 @@ async function discoverMcpSetting(command: string, cwd: string | undefined, env:
   signal.throwIfAborted();
   const started = Date.now();
   let stage:'initialize'|'config/read' = 'initialize';
-  const discovery = new JsonProcess(command, [...CODEX_ARGS,...(options.stateArgs ?? [])], { cwd, env });
+  const discovery = new JsonProcess(command, [...CODEX_ARGS,...(options.stateArgs ?? [])], { cwd, env,lifecycle:options.lifecycle,resourceKind:'host' });
   let abort!:()=>void;
   const cancelled = new Promise<never>((_,reject)=>{ abort=()=>reject(signal.reason); });
   signal.addEventListener('abort',abort,{once:true});
@@ -121,10 +123,11 @@ export async function invokeCodex(request: RuntimeRequest, command: string, proj
 
 async function runCodex(request: RuntimeRequest, command: string, project?: ProjectCli, scratch?: string): Promise<RuntimeResult> {
   const api = request.account.auth === 'api' ? cliApiSettings(request) : undefined;
-  const canAppend = ['cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(request.toolPolicyVersion ?? '') && (project ? true : await supportsCodexAppend(command));
+  const canAppend = ['cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(request.toolPolicyVersion ?? '') && (project ? true : await supportsCodexAppend(command,request));
   const cwd = scratch ?? (project ? guestProject : request.cwd);
+  const readOnlyProject=!!project&&isNativeProjectReadOnly(request);
   const usesHostProxy = !!scratch || (!project && request.webResearch && request.account.auth === 'cli');
-  const env = usesHostProxy ? await officialProjectNetworkEnv(cliEnv()) : project ? {} as NodeJS.ProcessEnv : cliEnv();
+  const env = usesHostProxy ? await officialProjectNetworkEnv(cliEnv(),request) : project ? {} as NodeJS.ProcessEnv : cliEnv();
   const historyHome = request.account.codexHome === 'project' ? verifiedProjectCodexHome(request.cwd) : undefined;
   if (historyHome && (!scratch || !project || !request.sessionPlan?.identity?.projectAccountFingerprint)) throw new Error('项目专用登录缺少已核验的项目执行身份。');
   if (historyHome) env.CODEX_HOME = historyHome;
@@ -147,12 +150,12 @@ async function runCodex(request: RuntimeRequest, command: string, project?: Proj
     env.CODEX_HOME = join(cwd,'.codex');
     await mkdir(env.CODEX_HOME, {mode:0o700});
   }
-  const args = project ? codexArgs(true) : await isolatedCodexArgs(command, cwd, env);
+  const args = project ? codexArgs(true) : await isolatedCodexArgs(command, cwd, env,{signal:request.signal,lifecycle:runtimeLifecycle(request)});
   if (request.webResearch) args.push('-c','web_search="disabled"');
   if (scratch && project?.officialCodex) {
     const stateArgs = ['-c',`log_dir=${JSON.stringify(scratch)}`,'-c',`sqlite_home=${JSON.stringify(scratch)}`];
     const setting = await discoverMcpSetting(command,cwd,env,{
-      stateArgs,signal:request.signal,timeoutMs:projectDiscoveryTimeoutMs,
+      stateArgs,signal:request.signal,lifecycle:runtimeLifecycle(request),timeoutMs:projectDiscoveryTimeoutMs,
       progress:(stage,state,elapsedMs)=>request.onEvent({kind:'diagnostic',detail:{
         observation:'codex_config_discovery',stage,state,elapsedMs,timeoutMs:projectDiscoveryTimeoutMs,
       }}),
@@ -180,7 +183,7 @@ async function runCodex(request: RuntimeRequest, command: string, project?: Proj
     args.push('-c', `model_provider=${JSON.stringify(API_PROVIDER)}`, '-c', `model_providers.${API_PROVIDER}={name="Platform API",base_url=${JSON.stringify(project ? gatewayPlaceholder + '/model/v1' : api.baseUrl)},env_key=${JSON.stringify(API_KEY_VARIABLE)},wire_api="responses",requires_openai_auth=false,supports_websockets=false}`, '-c', `model=${JSON.stringify(api.model)}`);
   }
   request.signal.throwIfAborted();
-  const proc = new JsonProcess(command, args, { cwd, env, imageEchoBytes: request.images?.reduce((sum, image) => sum + image.base64.length, 0), transport: scratch ? undefined : project?.launch(args, env as Record<string,string>), onExit: (code, signal) => {
+  const proc = new JsonProcess(command, args, { lifecycle:runtimeLifecycle(request), cwd, env, imageEchoBytes: request.images?.reduce((sum, image) => sum + image.base64.length, 0), transport: scratch ? undefined : project?.launch(args, env as Record<string,string>), onExit: (code, signal) => {
     if (scratch) request.onEvent({kind:'diagnostic',detail:{observation:'project_controller_exit',code,signal}});
     else request.onEvent({kind:'process_exit',detail:{code,signal,transport:'stdio',confirmed:true}});
   } });
@@ -188,7 +191,7 @@ async function runCodex(request: RuntimeRequest, command: string, project?: Proj
   const nativeTools = new NativeToolEvidence(project ? guestProject : cwd, request.onEvent);
   const fileApprovals = new NativeFileApprovals(request);
   const fileTargets = new Map<string,string>();
-  const confirmFiles = !!project && request.projectWork && request.workspaceGrant?.nativeFileApprovals === true;
+  const confirmFiles = !!project && request.projectWork && !isNativeProjectReadOnly(request) && request.workspaceGrant?.nativeFileApprovals === true;
   let done = false;
   let invalidProjectReceipt = false;
   const appended = new Map<string, InputHandoff>();
@@ -201,6 +204,7 @@ async function runCodex(request: RuntimeRequest, command: string, project?: Proj
   const completed = new Promise<Json>((resolve, reject) => { finish = resolve; fail = reject; });
   // Install rejection handling before handshake: an early exit must not become unhandled.
   void completed.catch(() => {});
+  let characters=0, lastNotice=-Infinity;
   const abort = () => { fail(new Error('Runtime execution interrupted; acceptance must be read from evidence.')); proc.kill('SIGTERM'); };
   request.signal.addEventListener('abort', abort, { once: true });
   proc.onFailure = error => { if (!done) fail(error); };
@@ -220,13 +224,13 @@ async function runCodex(request: RuntimeRequest, command: string, project?: Proj
     if (invalidProjectReceipt) return;
     const params: Json = message.params ?? {};
     if (message.id !== undefined && message.method) {
-      void (async () => {
+      void proc.callback(async () => {
         if (message.method === 'item/tool/call' && !done && nativeSessionId && nativeTurnId &&
             params.threadId === nativeSessionId && params.turnId === nativeTurnId) {
           try {
             const result = await executeTool(request, params.tool, params.arguments, params.callId);
             proc.send({ id: message.id, result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(result) }] } });
-          } catch { proc.send({ id: message.id, result: { success: false, contentItems: [{ type: 'inputText', text: 'Tool request was rejected by the platform.' }] } }); }
+          } catch (error) { proc.send({ id: message.id, result: { success: false, contentItems: [{ type: 'inputText', text: runtimeToolErrorText(request,params.tool,error,'Tool request was rejected by the platform.') }] } }); }
         } else if (message.method === 'item/tool/requestUserInput' && matches(params) && nativeTurnId && request.onInteraction && ['managed-artifacts-v1', 'cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(request.toolPolicyVersion ?? '')) {
           const response = await request.onInteraction({ providerRequestId: String(message.id), kind: 'question', operation: message.method, nativeSessionId, nativeTurnId, nativeItemId: params.itemId,
             questions: Array.isArray(params.questions) ? params.questions.map((q: Json) => ({ id: q.id, question: q.question, ...(Array.isArray(q.options) ? { options: q.options.map((o: Json) => o.label) } : {}) })) : [], payload: params });
@@ -250,7 +254,7 @@ async function runCodex(request: RuntimeRequest, command: string, project?: Proj
           if (matches(params) && nativeTurnId && request.onInteraction && ['managed-artifacts-v1', 'cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(request.toolPolicyVersion ?? '')) await request.onInteraction({ providerRequestId: String(message.id), kind: message.method.startsWith('mcpServer') ? 'elicitation' : 'approval', operation: message.method, nativeSessionId, nativeTurnId, nativeItemId: params.itemId, payload: {target:nativePermissionTarget(message.method,params)} });
           proc.send({ id: message.id, result: message.method.startsWith('mcpServer') ? { action: 'decline' } : { permissions: {}, scope: 'turn' } });
         } else proc.send({ id: message.id, error: { code: -32601, message: 'This client does not grant this capability.' } });
-      })().catch(error => fail(error instanceof Error ? error : new Error('Tool response failed.')));
+      }).catch(error => fail(error instanceof Error ? error : new Error('Tool response failed.')));
       return;
     }
     if (message.method === 'serverRequest/resolved' && params.threadId === nativeSessionId) { fileApprovals.closeRequest('codex:'+JSON.stringify(params.requestId)); request.onInteractionResolved?.(String(params.requestId)); return; }
@@ -291,6 +295,14 @@ async function runCodex(request: RuntimeRequest, command: string, project?: Proj
       const category = /network|connect|stream|socket|tls|dns/i.test(rawMessage) ? 'network_or_stream' : /time.?out|timed out/i.test(rawMessage) ? 'timeout' : /auth|permission|forbidden/i.test(rawMessage) ? 'authentication_or_permission' : /model/i.test(rawMessage) ? 'model' : /quota|limit|budget/i.test(rawMessage) ? 'limit' : 'runtime_error';
       const status = typeof info === 'object' ? info?.[rawCode]?.httpStatusCode : undefined;
       request.onEvent({ kind: 'diagnostic', detail: { notification: 'error', nativeSessionId, nativeTurnId: params.turnId, willRetry: params.willRetry === true, code, category, ...(typeof status === 'number' ? { httpStatusCode: status } : {}), message: `Codex reported ${category}; ${params.willRetry === true ? 'native retry pending' : 'awaiting native terminal event'}.` } });
+    } else if (request.progressPolicy && nativeTurnId && matches(params) &&
+        (message.method==='item/reasoning/textDelta' || message.method==='item/commandExecution/outputDelta') &&
+        typeof params.delta==='string' && params.delta.length) {
+      characters+=params.delta.length;
+      if (performance.now()-lastNotice>=10000) {
+        lastNotice=performance.now();
+        request.onEvent({kind:'diagnostic',detail:{observation:'provider_progress',characters}});
+      }
     } else if (message.method === 'item/reasoning/summaryTextDelta' && nativeTurnId && matches(params) && typeof params.delta === 'string') {
       request.onEvent({kind:'diagnostic',detail:{observation:'reasoning_summary',itemId:params.itemId,summary:params.delta}});
     } else if (message.method === 'item/started' && ['reasoning', 'mcpToolCall', 'dynamicToolCall', 'commandExecution'].includes(params.item?.type)) {
@@ -351,7 +363,7 @@ async function runCodex(request: RuntimeRequest, command: string, project?: Proj
       if (['experimental_bearer_token', 'auth', 'gateway_oauth', 'aws', 'query_params', 'http_headers', 'env_http_headers'].some(key => selected[key] != null && (typeof selected[key] !== 'object' || Object.keys(selected[key]).length > 0))) throw new Error('Codex API provider contains inherited authentication or request overrides; refusing account fallback.');
       request.onEvent({ kind: 'diagnostic', detail: { authentication: 'api', evidence: 'config/read', modelProvider: API_PROVIDER, model: api.model, endpointOrigin: new URL(api.baseUrl).origin, credentialSource: project ? 'host_gateway' : 'selected_account_environment', oauthFallback: false } });
     }
-    const options = { cwd, approvalPolicy: confirmFiles ? 'untrusted' : 'never', ...(reviewProfile ? {permissions:reviewProfile, runtimeWorkspaceRoots:[cwd]} : {sandbox: project && !scratch && !confirmFiles ? 'workspace-write' : 'read-only'}), ...(request.member.model ? { model: request.member.model } : {}), ...(api ? { modelProvider: API_PROVIDER } : {}) };
+    const options = { cwd, approvalPolicy: confirmFiles ? 'untrusted' : 'never', ...(reviewProfile ? {permissions:reviewProfile, runtimeWorkspaceRoots:[cwd]} : {sandbox: project && !scratch && !confirmFiles && !readOnlyProject ? 'workspace-write' : 'read-only'}), ...(request.member.model ? { model: request.member.model } : {}), ...(api ? { modelProvider: API_PROVIDER } : {}) };
     let resumeId = request.nativeSessionId;
     const replace = (reason: string) => {
       request.onEvent({ kind: 'session_replaced', detail: { previousSessionId: resumeId, beforeInput: true, reason } }); resumeId = undefined;
@@ -378,7 +390,7 @@ async function runCodex(request: RuntimeRequest, command: string, project?: Proj
     }
     session ??= await proc.call('thread/start', { ...options, ephemeral: historyHome ? false : !!scratch || !!reviewProfile || (!!project && !project.history),
       ...(scratch ? {environments,selectedCapabilityRoots:[],multiAgentMode:'none',modelProvider:'openai',allowProviderModelFallback:false} : {}),
-      dynamicTools: runtimeTools(request).map(tool => ({ type: 'function', ...tool })), developerInstructions: project ? `Work directly in the selected Linux project at ${guestProject}. Run native file and command tools in that directory to implement and verify the request. Use the platform tools for collaboration. Respect existing user changes.${request.gitDelivery ? ' For requested Git delivery use the native apply_patch file tool for edits. Then call project_git_deliver to present the approval card, even when the user asks to see the diff first. When asked for a PR or CI repair, set pullRequest=true. The tool waits for confirmation and performs the push; the platform tracks the PR and checks.' : ''}${confirmFiles ? ' Use project_environment_check for git --version, node --version, and pwd. It runs after user approval in a separate isolated project copy.' : ''}` : `Use only these platform tools: ${runtimeTools(request).map(t => t.name).join(', ')}. Never access files outside the supplied workspace. Native file changes are disabled. Ordinary tasks require explicit tools; A2A assistance does not transfer ownership.` });
+      dynamicTools: runtimeTools(request).map(tool => ({ type: 'function', ...tool })), developerInstructions: readOnlyProject ? `Read the original project at ${guestProject} through the platform read-only file view. The OS rejects changes to this project. Read, search and run query commands; do not use file mutation tools or attempt to change project permissions. Temporary scratch files may be written under /tmp. SQLite must use an explicit read-only connection. Unsupported WAL, journal or active-writer states are errors, not permission to bypass locks with immutable. Use the platform tools for collaboration. Existing native history is not a substitute for reading the current files.` : project ? `Work directly in the selected Linux project at ${guestProject}. Run native file and command tools in that directory to implement and verify the request. Use the platform tools for collaboration. Respect existing user changes.${request.gitDelivery ? ' For requested Git delivery use the native apply_patch file tool for edits. Then call project_git_deliver to present the approval card, even when the user asks to see the diff first. When asked for a PR or CI repair, set pullRequest=true. The tool waits for confirmation and performs the push; the platform tracks the PR and checks.' : ''}${confirmFiles ? ' Use project_environment_check for git --version, node --version, and pwd. It runs after user approval in a separate isolated project copy.' : ''}` : `Use only these platform tools: ${runtimeTools(request).map(t => t.name).join(', ')}. Never access files outside the supplied workspace. Native file changes are disabled. Ordinary tasks require explicit tools; A2A assistance does not transfer ownership.` });
     if (confirmFiles && (session.approvalPolicy !== 'untrusted' || session.cwd !== (historyHome && resumeId ? guestProject : cwd)))
       throw new Error('Codex 未确认项目目录和本轮文件审批策略。');
     if (typeof session.thread?.id !== 'string') throw new Error('Native session identity mismatch.');

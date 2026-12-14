@@ -233,6 +233,7 @@ export class VisibilityService {
   validateInvocation(invocationId: string) {
     const i = this.store.invocation(invocationId), c = this.store.contract(invocationId);
     if (c.visibilityEpoch === undefined) return; // Preserve frozen legacy behavior.
+    this.store.obligations.validateInvocation(invocationId);
     if (i.roomMember) this.store.roomMembers.assertCurrent(i.roomMember, i.conversationId, i.memberId);
     this.assertConversation(i.conversationId, i.memberId);
     if (c.visibilityEpoch !== this.epoch()) conflict('材料可见性已经变化，不能继续发送旧输入。');

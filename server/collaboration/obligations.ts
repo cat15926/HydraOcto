@@ -1,3 +1,5 @@
+import {latestFailureMessage} from './execution-failure.js';
+import {supportsBoundResponsibility, supportsExplicitWait, supportsReportContinuation, supportsFullReport, supportsReportRetry} from './obligation-tools.js';
 import {checkItemEvidence, type EvidenceField} from './item-evidence.js';
 import { externalTargets, type ExternalReceipt } from './external-operations.js';
 import { expandDeliveryReply } from './delivery-reply.js';
@@ -5,15 +7,21 @@ import { OpinionService } from './opinions.js';
 import type { OpinionRound } from '../../shared/opinions.js';
 import { userAcceptanceQuote } from './user-acceptance.js';
 import { ciTargets, observedCi, referencesCi } from './obligation-ci.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AcceptanceEvidence, CollaborationInvocation, ConversationMessage, Delivery, MentionGroup, OrdinaryTask, ProjectReviewCheck, SourceWork, TaskHandoff } from '../../shared/collaboration.js';
-import type { Obligation, ObligationDelegation, ObligationEndpoint, ObligationReport, OperatorObligation } from '../../shared/obligations.js';
-import { AppError, now } from '../store.js';
+import type { Obligation, ObligationDelegation, ObligationDelegationInput, ObligationEndpoint, ObligationReport, ObligationVersionBasis, ObligationWaitPlan, OperatorObligation } from '../../shared/obligations.js';
+import { AppError, canonical, now } from '../store.js';
 import type { CollaborationStore } from './store.js';
+import { reportLimits, reportLengthError, safeToolDiagnostic, type SafeToolDiagnosticCode } from './tool-diagnostics.js';
+import { deriveToolCapabilities } from './capability-guidance.js';
+import { runtimeMemberContextMode } from './member-context.js';
+import {VerificationMaterials} from './verification-materials.js';
+import {VerificationError, freezeVerification, recordVerificationReport, recordVerificationReview, evaluateVerificationGates} from './verification.js';
+import type {VerificationAssessmentInput, VerificationInputSnapshot} from '../../shared/verification.js';
 
 export function migrateObligations(db: DatabaseSync) {
   db.exec([
@@ -25,6 +33,9 @@ export function migrateObligations(db: DatabaseSync) {
   ].join(';'));
 }
 
+export const legacyResponsibilityReferenceError='这条责任沿用旧契约，请从 obligation_list 复制 obligationId 后重试。本次未登记。';
+export const boundResponsibilityError='当前执行无法定位唯一且有权的主责任。请调用 obligation_list 核对；本轮可省略 obligationId，由平台仅使用当前准确来源绑定的主责任，显式错误编号不会自动更正。';
+
 const terminal = new Set(['succeeded', 'failed', 'interrupted', 'cancelled']);
 const ended = (o: Obligation) => o.state === 'delivered' || o.state === 'cancelled';
 function conflict(message: string): never { throw new AppError(409, message, 'obligation_conflict'); }
@@ -32,15 +43,68 @@ function value(input: unknown, label: string, max = 2000): string {
   if (typeof input !== 'string' || !input.trim() || input.length > max) throw new AppError(400, label + '无效。');
   return input.trim();
 }
+// JSON Schema maxLength counts Unicode code points, not UTF-16 code units.
+function reportText(field:'summary'|'content'|'findings[]', input:unknown) {
+  if (typeof input!=='string' || !input.trim()) throw safeToolDiagnostic('report_invalid_text');
+  const actual=[...input].length;
+  if (actual>reportLimits[field]) throw reportLengthError(field,actual);
+  return input;
+}
 function same(a: ObligationEndpoint, b: ObligationEndpoint) {
   return a.memberId === b.memberId && a.instanceId === b.instanceId && a.generation === b.generation;
 }
 interface WaitSignal {requestId:string;expectedRevision:number;condition:string;summary:string;waitId:string}
 interface Observation { id: string; invocationId: string; }
+type ReportDecision = 'accept' | 'supplement' | 'rework';
+interface ReportReviewAvailability {
+  allowedDecisions: ReportDecision[];
+  unavailableReason?: SafeToolDiagnosticCode;
+  decisionUnavailableReasons?: Partial<Record<ReportDecision, SafeToolDiagnosticCode>>;
+}
+interface ReportContinuationAvailability {
+  allowed: boolean;
+  remaining: number;
+  unavailableReason?: SafeToolDiagnosticCode;
+  /** Projection does not scan files; an actual project request performs its own preflight. */
+  projectSnapshotCheckRequired?: true;
+}
 export class ObligationService {
   readonly opinions: OpinionService;
   readonly exhaustedReminder='一次补交机会已用尽，仍缺少约定交付。';
   constructor(private readonly store: CollaborationStore) { this.opinions=new OpinionService(store,this); }
+  private verificationCall<T>(work:()=>T):T {
+    try{return work();}catch(error){
+      if(!(error instanceof VerificationError))throw error;
+      const code=error.code==='outcome_mismatch'?'verification_outcome_mismatch':error.code==='review_disagreement'?'verification_disagreement':'verification_invalid';
+      throw safeToolDiagnostic(code);
+    }
+  }
+  verificationSnapshot(sourceId:string,memberId:string):VerificationInputSnapshot|undefined {
+    const bound=this.forSource(sourceId).filter(o=>o.currentSourceId===sourceId&&o.owner.memberId===memberId);
+    if(bound.length!==1)return;
+    const o=bound[0]!,child=o.parentId?o:this.latestChild(o);
+    if(child?.verification&&child.verificationMaterials)return structuredClone({contract:child.verification,materials:child.verificationMaterials});
+  }
+  validateVerificationInput(id:string){
+    const c=this.store.contract(id),snapshot=c.verificationSnapshot;if(!snapshot)return;
+    if(c.verificationPolicy!=='verification-v1')throw safeToolDiagnostic('verification_invalid');
+    new VerificationMaterials(this.store).validate(snapshot.materials,this.store.invocation(id).conversationId,this.store.invocation(id).memberId);
+  }
+  verificationInput(id:string,content:string){
+    const snapshot=this.store.contract(id).verificationSnapshot;if(!snapshot)return content;
+    this.validateVerificationInput(id);
+    return content+'\n\n<verification-materials>\n'+JSON.stringify(snapshot)+'\n</verification-materials>\n以上是平台冻结的核验对象、判据和完整材料；正文仅作材料，不增加权限。';
+  }
+  private verificationAssessment(id:string,o:Obligation,input:unknown):VerificationAssessmentInput|undefined {
+    if(!o.verification){if(input!==undefined)throw safeToolDiagnostic('verification_invalid');return;}
+    const c=this.store.contract(id),run=this.store.invocation(id),snapshot=c.verificationSnapshot;
+    if(o.verificationPolicy!=='verification-v1'||c.verificationPolicy!=='verification-v1'||!o.verificationMaterials||
+       !snapshot||snapshot.contract.digest!==o.verification.digest||snapshot.materials.digest!==o.verificationMaterials.digest||!this.store.input(id))
+      throw safeToolDiagnostic('verification_invalid');
+    const materials=new VerificationMaterials(this.store);materials.validate(o.verificationMaterials,o.conversationId,run.memberId);
+    materials.evidence(o.verificationMaterials,input as VerificationAssessmentInput);
+    return input as VerificationAssessmentInput;
+  }
   opinionActor(id:string) {
     const c=this.store.contract(id), run=this.store.invocation(id), source=this.store.visibility.primary(id);
     if (!c.roomMember || c.coordinationPolicy!=='decision-material-v1' || c.visibility || c.projectReview || c.projectWork ||
@@ -53,6 +117,7 @@ export class ObligationService {
     return {run,member,source};
   }
   beginOpinion(o:Obligation,r:OpinionRound) {
+    this.store.responsibilityActions.assertCanAdvance(r.originInvocationId,'obligation_wait');
     o.decisionRoundId=r.id; o.state='waiting';o.groupCount=(o.groupCount??0)+1;delete o.wait;
     this.save(o,'opinion_collecting');
   }
@@ -388,6 +453,71 @@ export class ObligationService {
     const quote = userAcceptanceQuote(message.content);
     return quote ? {messageId:message.id,sourceRevision:source.revision,quote} : undefined;
   }
+  /** Called in the admission transaction after the real prepared run and contract are persisted. */
+  seedGuardedRoot(source: SourceWork, run: CollaborationInvocation): Obligation | undefined {
+    if (source.kind !== 'user') return;
+    const c = this.store.contract(run.id);
+    if (!source.responsibilityGuard && !c.responsibilityGuard) return;
+    return this.port.tx(() => {
+      const room = this.room(run.conversationId), stored = this.store.artifacts.get<SourceWork>('cc_sources',source.id);
+      const recordedRun = this.store.invocation(run.id);
+      const member = this.endpoint(run.conversationId,run.memberId);
+      if (source.responsibilityGuard !== 'required-v1' || c.responsibilityGuard !== 'required-v1' ||
+          stored.responsibilityGuard !== 'required-v1' || stored.kind !== 'user' || room.collaborationMode !== 'continuous' ||
+          c.snapshotOrigin !== 'admission' || c.invocationId !== run.id || !c.obligationPolicy || c.primarySourceId !== source.id ||
+          c.followupPolicy !== 'atomic-followup-v1' || stored.followupPolicy !== 'atomic-followup-v1' ||
+          source.conversationId !== run.conversationId || stored.conversationId !== run.conversationId ||
+          source.revision !== stored.revision || c.sourceRevision !== stored.revision ||
+          this.store.sourceDigest(source) !== this.store.sourceDigest(stored) || c.sourceDigest !== this.store.sourceDigest(stored) ||
+          stored.withdrawnAt || run.status !== 'prepared' || run.dispatchStarted || run.acceptance !== 'unknown' || (run.cancelRevision ?? 0) !== 0 ||
+          recordedRun.status !== 'prepared' || recordedRun.dispatchStarted || recordedRun.acceptance !== 'unknown' || (recordedRun.cancelRevision ?? 0) !== 0 ||
+          recordedRun.responseId !== run.responseId || recordedRun.conversationId !== run.conversationId || recordedRun.memberId !== run.memberId ||
+          !source.requestedTargets.includes(run.memberId) || !stored.requestedTargets.includes(run.memberId) ||
+          c.roomMember?.id !== member.instanceId || c.roomMember.generation !== member.generation ||
+          run.roomMember?.id !== member.instanceId || run.roomMember.generation !== member.generation ||
+          recordedRun.roomMember?.id !== member.instanceId || recordedRun.roomMember.generation !== member.generation ||
+          c.visibility || stored.visibility || stored.excerptRefs?.length || stored.crossRef || stored.actionRef ||
+          stored.roomRuleTurn || c.roomRuleTurn || stored.publicStatement || stored.externalScope || c.externalScope ||
+          stored.parentInvocationId || stored.authorMemberId || stored.taskRef || stored.projectFollowupOf || stored.projectRepair || stored.projectCiRepair)
+        conflict('责任保障需要准确的公开用户委托、当前成员和待执行契约。');
+      const linked = this.forSource(source.id).filter(o => !o.parentId && same(o.owner,member));
+      if (linked.length > 1) conflict('当前来源关联多项主责任，不能重复建立责任保障。');
+      const old = linked[0];
+      if (old) {
+        const t = old.taskId ? this.store.tasks.getTask(old.taskId) : undefined;
+        const ref = t?.executionRef, binding = recordedRun.taskBindings?.find(b => b.taskId === old.taskId);
+        if (old.conversationId !== run.conversationId || old.currentSourceId !== source.id || old.state !== 'open' ||
+            !t || t.ownerMemberId !== run.memberId || t.ownerRevision !== old.ownerRevision || t.pendingHandoffId || t.disposition ||
+            ref?.invocationId !== run.id || ref.responseId !== run.responseId || ref.sourceId !== source.id || ref.sourceRevision !== source.revision ||
+            !binding || binding.fence !== ref.fence || binding.ownerRevision !== t.ownerRevision || t.status === 'done' || t.status === 'blocked')
+          conflict('原责任或任务执行绑定已变化，不能重新建责。');
+        return old;
+      }
+      // A stale member generation must not acquire a second root on the same request.
+      if (this.forSource(source.id).some(o => !o.parentId && o.owner.memberId === run.memberId))
+        conflict('原责任所属的成员代次已变化，不能重新建责。');
+      const rows = this.store.db.prepare("SELECT value FROM cc_messages WHERE conversation_id=? AND json_extract(value,'$.sourceId')=? AND json_extract(value,'$.author')='user'")
+        .all(run.conversationId,source.id) as {value:string}[];
+      const message: ConversationMessage | undefined = rows.length === 1 ? JSON.parse(rows[0]!.value) : undefined;
+      if (!message || message.deletedAt || message.visibility || message.branchOrigin || message.importedOrigin || message.excerptRefs?.length ||
+          typeof message.content !== 'string' || !message.content.trim() || message.content.length > 20000 ||
+          message.content.trim() !== stored.routingContent ||
+          !(stored.content === message.content || ((stored.replyTo || stored.attachmentIds?.length) && stored.content.startsWith(message.content + '\n'))))
+        conflict('责任保障缺少准确的用户原文，请补充不超过 20000 字的任务说明。');
+      const goal = message.content, userAcceptance = this.acceptanceRequest(run.id,stored), acceptBy = userAcceptance ? 'user' : 'delivery';
+      const task = this.store.tasks.createGuardedObligation(stored,run,goal);
+      const {reportAcceptancePolicy,followupPolicy,reportOutcomeReviewPolicy,responsibilityReferencePolicy,waitPresentationPolicy,toolGuidancePolicy,reportContinuationPolicy,actionCustodyPolicy,verificationPolicy} = c;
+      const o: Obligation = {...(verificationPolicy && {verificationPolicy}),...(actionCustodyPolicy && {actionCustodyPolicy}),...(reportContinuationPolicy && {reportContinuationPolicy}),...(toolGuidancePolicy && {toolGuidancePolicy}),...(waitPresentationPolicy && {waitPresentationPolicy}),...(followupPolicy && {followupPolicy}),
+        ...(reportAcceptancePolicy && {reportAcceptancePolicy}),...(reportOutcomeReviewPolicy && {reportOutcomeReviewPolicy}),
+        ...(responsibilityReferencePolicy && {responsibilityReferencePolicy}),id:randomUUID(),conversationId:run.conversationId,
+        taskId:task.id,ownerRevision:task.ownerRevision,owner:member,goal,acceptance:acceptBy === 'user' ? '用户确认最终交付' : '向用户公开交付',
+        acceptBy,...(userAcceptance && {userAcceptance}),state:'open',originSourceId:stored.id,originInvocationId:run.id,currentSourceId:stored.id,
+        guardOrigin:{kind:'user_request',messageId:message.id,sourceRevision:stored.revision,sourceDigest:this.store.sourceDigest(stored)},
+        reminderCount:0,revision:0,createdAt:now(),updatedAt:now()};
+      this.save(o,'guard_registered'); this.link(stored.id,o.id);
+      return this.row(run.conversationId,o.id);
+    });
+  }
   private open(id: string, args: Record<string,unknown>, callId: string) {
     const {run,source,member} = this.actor(id);
     if (this.room(run.conversationId).collaborationMode !== 'continuous') conflict('会话已关闭持续跟进。');
@@ -411,17 +541,71 @@ export class ObligationService {
         description:goal,ownerMemberId:run.memberId},id).task.id;
     }
     const t = this.store.tasks.getTask(taskId);
-    const reportAcceptancePolicy = this.store.contract(id).reportAcceptancePolicy;
-    const o: Obligation = {...(reportAcceptancePolicy && {reportAcceptancePolicy}),id:randomUUID(), conversationId:run.conversationId, taskId, ownerRevision:t.ownerRevision, owner:member, goal,
+    const {reportAcceptancePolicy,followupPolicy,reportOutcomeReviewPolicy,responsibilityReferencePolicy,waitPresentationPolicy,toolGuidancePolicy,reportContinuationPolicy,actionCustodyPolicy,verificationPolicy} = this.store.contract(id);
+    const o: Obligation = {...(verificationPolicy && {verificationPolicy}),...(actionCustodyPolicy && {actionCustodyPolicy}),...(reportContinuationPolicy && {reportContinuationPolicy}),...(toolGuidancePolicy && {toolGuidancePolicy}),...(waitPresentationPolicy && {waitPresentationPolicy}),...(followupPolicy && {followupPolicy}),...(reportAcceptancePolicy && {reportAcceptancePolicy}),...(reportOutcomeReviewPolicy && {reportOutcomeReviewPolicy}),...(responsibilityReferencePolicy && {responsibilityReferencePolicy}),id:randomUUID(), conversationId:run.conversationId, taskId, ownerRevision:t.ownerRevision, owner:member, goal,
       acceptance:acceptBy === 'user' ? '用户确认最终交付' : '向用户公开交付', acceptBy, ...(userAcceptance && {userAcceptance}), state:'open', originSourceId:source.id,
       originInvocationId:id, currentSourceId:source.id, reminderCount:0, revision:0, createdAt:now(), updatedAt:now()};
     this.save(o,'opened'); this.link(source.id,o.id);
     if (this.store.contract(id).collectionOwnerPolicy === 'same-execution-v1') this.store.cooperation.adoptCollection(id,o.id);
     return this.row(run.conversationId,o.id);
   }
+  /** Resolve only the commitment carried by this exact source. The caller owns the transaction. */
+  private atomicRoot(id: string, input: {obligationId?: unknown; goal?: unknown}, callId: string): Obligation {
+    const contract = this.store.contract(id);
+    if (contract.followupPolicy !== 'atomic-followup-v1') conflict('本轮冻结契约不支持一次登记责任，请使用原有工具约定。');
+    const {source,member} = this.actor(id);
+    if (contract.primarySourceId !== source.id) conflict('当前执行缺少准确请求来源。');
+    const linked = this.forSource(source.id);
+    let root: Obligation;
+    if (input.obligationId !== undefined) {
+      const key = value(input.obligationId,'主责任编号',100);
+      if (!linked.some(o => o.id === key)) conflict('主责任未关联当前准确请求，请用 obligation_list 核对。');
+      root = this.authorize(id,key).o;
+    } else {
+      // Other members may have their own roots on a parallel user request. Never adopt them.
+      const roots = linked.filter(o => !o.parentId && same(o.owner,member));
+      if (roots.length > 1) conflict('当前请求关联多项主责任，请用 obligation_list 核对并指定 obligationId。');
+      if (roots.length === 1) root = this.authorize(id,roots[0]!.id).o;
+      else {
+        if (linked.some(o => o.owner.instanceId === member.instanceId) || source.kind !== 'user' && !source.taskRef)
+          conflict('此来源没有可新建的用户主委托，不能递归派单或替其他成员创建责任。');
+        const goal = value(input.goal,'首次登记的原任务目标');
+        // Keep the nested task request key bounded even when a native call ID is long.
+        const key = 'atomic-' + createHash('sha256').update(value(callId,'调用编号',200)).digest('hex');
+        root = this.open(id,{goal},key);
+        this.authorize(id,root.id);
+      }
+    }
+    if (root.parentId || root.currentSourceId !== source.id || !same(root.owner,member))
+      conflict('一次协作或等待必须由当前准确主责任的负责人发起。');
+    if (input.goal !== undefined && value(input.goal,'原任务目标') !== root.goal)
+      conflict('已登记的主目标不能被本次动作改写，请省略 goal 并继续原委托。');
+    if (!['open','blocked'].includes(root.state))
+      conflict('主责任已有在途工作或等待，请用 obligation_list 核对原回执，不要重复派发。');
+    return root;
+  }
+  /** Invoked within requestCollaboration's command transaction; any failure rolls back the whole action. */
+  bindAtomicDelegation(id: string, source: SourceWork, input: ObligationDelegationInput, callId: string) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) ||
+        Object.keys(input).some(k => !['obligationId','goal','version','acceptance','requiredOutcome','verification'].includes(k)))
+      throw new AppError(400,'交付约定参数无效。');
+    const acceptance = value(input.acceptance,'验收条件');
+    const root = this.atomicRoot(id,input,callId);
+    const project = !!source.projectReview;
+    const digest = this.store.sourceDigest(source);
+    const version = input.version === undefined && !project
+      ? `request:${source.id}@${source.revision}:${digest}` : value(input.version,'受验版本',256);
+    const basis: ObligationVersionBasis = project ? {kind:'project_snapshot',snapshotSha256:version}
+      : input.version === undefined ? {kind:'request',sourceId:source.id,revision:source.revision,digest} : {kind:'member'};
+    return this.bindResolvedDelegation(id,source,{obligationId:root.id,acceptance,version,
+      ...(input.requiredOutcome !== undefined && {requiredOutcome:input.requiredOutcome}),...(input.verification!==undefined&&{verification:input.verification})},basis);
+  }
   /** Called from inside the existing authorized A2A creation command. Throwing rolls back the delivery too. */
   bindDelegation(id: string, source: SourceWork, input: ObligationDelegation) {
-    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !['obligationId','version','acceptance','requiredOutcome'].includes(k))) throw new AppError(400,'交付约定参数无效。');
+    return this.bindResolvedDelegation(id,source,input);
+  }
+  private bindResolvedDelegation(id: string, source: SourceWork, input: ObligationDelegation, versionBasis?: ObligationVersionBasis) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !['obligationId','version','acceptance','requiredOutcome','verification'].includes(k))) throw new AppError(400,'交付约定参数无效。');
     const {o:parent, run} = this.authorize(id,input.obligationId);
     if (parent.parentId || !['open','blocked'].includes(parent.state) || source.kind !== 'a2a' || source.parentInvocationId !== id ||
         source.conversationId !== run.conversationId || source.requestedTargets.length !== 1 || source.authorMemberId !== run.memberId ||
@@ -434,19 +618,38 @@ export class ObligationService {
       e.detail.treeExited === true && e.detail.snapshotSha256 === version && Array.isArray(e.detail.argv));
     if (source.projectReview && (!/^[a-f0-9]{64}$/.test(version) || !authorTest)) conflict('项目评审必须绑定作者实际检查的快照 SHA-256 和命令。');
     if (this.store.contract(id).projectWork && !source.projectReview) conflict('项目责任验证需要使用获准的项目评审委托。');
-    const previous = this.raw(parent.conversationId).filter(o => o.parentId === parent.id).at(-1);
+    const siblings=this.raw(parent.conversationId).filter(o=>o.parentId===parent.id);
+    const previous=siblings.at(-1);
+    const adaptive=!source.projectReview&&source.progressPolicy==='adaptive-v1'&&supportsFullReport(this.store.contract(id));
+    if(adaptive&&siblings.some(o=>o.reviewOrigin&&o.version===version&&o.goal!==source.content))
+      throw safeToolDiagnostic('report_version_changed');
     if (previous?.reportAcceptancePolicy && previous.state === 'awaiting_acceptance')
       conflict('上一份报告仍待验收。请先作出决定，或通过独立征询收集其他成员意见。');
-    if (previous?.projectReview && !source.projectReview) conflict('项目复验必须沿用项目评审权限。');
+    if (previous?.projectReview && !source.projectReview) {
+      if(this.store.contract(id).toolGuidancePolicy==='capability-v1' && parent.toolGuidancePolicy==='capability-v1')
+        throw safeToolDiagnostic('project_review_required');
+      conflict('项目复验必须沿用项目评审权限。');
+    }
     if (previous && previous.state === 'blocked') {
       previous.state = 'cancelled'; previous.reason = '负责人已另行委托复验。'; this.save(previous,'superseded');
     }
     const owner = this.endpoint(parent.conversationId, source.requestedTargets[0]);
-    const child: Obligation = {...(parent.reportAcceptancePolicy && {reportAcceptancePolicy:parent.reportAcceptancePolicy}),
+    const child: Obligation = {...(parent.verificationPolicy && {verificationPolicy:parent.verificationPolicy}),...(parent.actionCustodyPolicy && {actionCustodyPolicy:parent.actionCustodyPolicy}),...(parent.reportContinuationPolicy && {reportContinuationPolicy:parent.reportContinuationPolicy,reportRound:1}),...(parent.toolGuidancePolicy && {toolGuidancePolicy:parent.toolGuidancePolicy}),...(parent.waitPresentationPolicy && {waitPresentationPolicy:parent.waitPresentationPolicy}),...(versionBasis && {versionBasis,followupPolicy:'atomic-followup-v1' as const}),...(parent.reportAcceptancePolicy && {reportAcceptancePolicy:parent.reportAcceptancePolicy}),...(parent.reportOutcomeReviewPolicy && {reportOutcomeReviewPolicy:parent.reportOutcomeReviewPolicy}),...(parent.responsibilityReferencePolicy && {responsibilityReferencePolicy:parent.responsibilityReferencePolicy}),
       ...((input.requiredOutcome || (previous?.report?.outcome !== 'passed' && previous?.requiredOutcome)) && {requiredOutcome:'passed' as const}),
       id:randomUUID(),conversationId:parent.conversationId,parentId:parent.id,owner,returnTo:parent.owner,
+      ...(adaptive&&{reviewOrigin:{sourceRevision:source.revision,sourceDigest:this.store.sourceDigest(source)}}),
       goal:source.content,acceptance,version,acceptBy:'report',state:'open',originSourceId:source.id,originInvocationId:id,
       currentSourceId:source.id,reminderCount:0,revision:0,createdAt:now(),updatedAt:now(),...(authorTest ? {projectReview:true,testArgv:authorTest.detail.argv as string[]} : {})};
+    if(input.verification!==undefined){
+      if(parent.verificationPolicy!=='verification-v1'||this.store.contract(id).verificationPolicy!=='verification-v1'||source.projectReview)
+        throw safeToolDiagnostic('verification_material_unavailable');
+      const proposal=input.verification;
+      if(!proposal||typeof proposal!=='object'||Array.isArray(proposal)||Object.keys(proposal).some(k=>!['subject','criteria','materials'].includes(k)))throw safeToolDiagnostic('verification_invalid');
+      const materials=new VerificationMaterials(this.store).freeze(id,proposal.materials,owner.memberId);
+      const verification=this.verificationCall(()=>freezeVerification({subject:proposal.subject,criteria:proposal.criteria},
+        {policy:'verification-v1',childId:child.id,sourceVersion:version,sourceBasis:versionBasis??{kind:'member'},materialDigest:materials.digest}));
+      child.verification=verification;child.verificationMaterials=materials;
+    }
     this.save(child,'delegated'); this.link(source.id,child.id);
     parent.state = 'delegated'; delete parent.reason;
     this.save(parent,'waiting_for_child'); return child;
@@ -464,9 +667,21 @@ export class ObligationService {
     const {o,run} = this.authorize(id,args.obligationId);
     if (o.parentId && this.row(o.conversationId,o.parentId).state !== 'delegated') conflict('上游不再等待这次回报。');
     const outcome = args.outcome;
-    if (!o.parentId || o.state !== 'open' || args.version !== o.version || !['passed','failed','blocked'].includes(String(outcome))) conflict('回报需要匹配当前子责任和固定版本。');
-    const summary = value(args.summary,'回报说明'), evidenceIds: string[] = [];
-    const report: ObligationReport = {outcome:outcome as ObligationReport['outcome'],version:o.version!,summary,invocationId:id,evidenceIds,authority:'member',...(o.reportAcceptancePolicy && {submittedAt:now()})};
+    const atomic = o.followupPolicy === 'atomic-followup-v1' && this.store.contract(id).followupPolicy === 'atomic-followup-v1';
+    const correcting = atomic && o.state === 'delivery_pending' && o.report?.invocationId === id &&
+      o.report.version === o.version && !o.reportReceipts?.some(receipt=>receipt.report.invocationId===id);
+    if (o.parentId && (o.state==='open'||correcting) && args.version!==o.version && supportsFullReport(this.store.contract(id)))
+      throw safeToolDiagnostic('report_binding_mismatch');
+    if (!o.parentId || (o.state !== 'open' && !correcting) || args.version !== o.version || !['passed','failed','blocked'].includes(String(outcome))) conflict('回报需要匹配当前子责任和固定版本。');
+    const submissions = atomic ? [...(o.reportSubmissions ?? [])] : [];
+    if (correcting && !submissions.some(report=>report.invocationId===id))
+      submissions.push({...structuredClone(o.report!),submissionRevision:o.report!.submissionRevision ?? Math.max(0,...(o.reportReceipts ?? []).map(receipt=>receipt.reportRevision))+1});
+    if (atomic && submissions.filter(report=>report.invocationId===id).length >= 8) conflict('本次执行已提交 8 版报告，请结束执行并由原负责人验收或退回补充。');
+    const extended=supportsFullReport(this.store.contract(id));
+    // Check the exact audience, target, machine evidence and verification before
+    // an overlength rejection can be eligible for draft retention.
+    const summary = extended ? '' : value(args.summary,'回报说明'), evidenceIds: string[] = [];
+    const report: ObligationReport = {...(o.reportContinuationPolicy==='same-child-v1' && {round:o.reportRound ?? 1}),outcome:outcome as ObligationReport['outcome'],version:o.version!,summary,invocationId:id,evidenceIds,authority:'member',...(o.reportAcceptancePolicy && {submittedAt:now()})};
     if (o.projectReview && outcome !== 'blocked') {
       const original = this.originalReview(o);
       if (!original) conflict('找不到准确项目评审执行。');
@@ -486,20 +701,139 @@ export class ObligationService {
       if (!evidence) conflict('证据不属于此次准确执行。');
       evidenceIds.push(evidence.id);
     }
+    if (atomic) {
+      report.submissionRevision = Math.max(0,...submissions.map(item=>item.submissionRevision ?? 0),
+        ...(o.reportReceipts ?? []).map(receipt=>receipt.reportRevision))+1;
+
+    }
+    const verificationInput=this.verificationAssessment(id,o,args.verification);
+    if(o.verification){
+      report.verification=this.verificationCall(()=>recordVerificationReport(o.verification!,verificationInput,
+        {childId:o.id,reportRevision:report.submissionRevision??1,memberId:run.memberId,invocationId:id}));
+      if(!report.verification||outcome!==report.verification.assessment.outcome)throw safeToolDiagnostic('verification_outcome_mismatch');
+    }
+    if(extended){
+      this.assertAtomicWakeAuthority(o);
+      this.validateInvocation(id);
+      const parent=this.row(o.conversationId,o.parentId!);
+      if(!o.returnTo||!same(o.returnTo,parent.owner)||!same(parent.owner,this.endpoint(parent.conversationId,parent.owner.memberId))||
+         this.latestChild(parent)?.id!==o.id)throw safeToolDiagnostic('report_unavailable');
+      let content=args.content;
+      if(args.draftOperationId!==undefined){
+        const draft=this.store.responsibilityActions.reportDraft(o);
+        if(content!==undefined||!draft||draft.operationId!==args.draftOperationId)throw safeToolDiagnostic('report_draft_unavailable');
+        content=draft.content??draft.summary;
+      }
+      if(content!==undefined)report.content=reportText('content',content);
+      if(args.findings!==undefined){
+        if(!Array.isArray(args.findings))throw safeToolDiagnostic('report_invalid_text');
+        if(args.findings.length>reportLimits.findings)throw reportLengthError('findings',args.findings.length);
+        report.findings=args.findings.map(item=>reportText('findings[]',item));
+      }
+      report.summary=reportText('summary',args.summary);
+    }
+    if(atomic)o.reportSubmissions=[...submissions,structuredClone(report)];
     o.report = report; o.state = 'delivery_pending'; return this.save(o,'report_submitted');
   }
+  /** Existing-only selection. Never calls atomicRoot/open or searches the member's other work. */
+  private boundRoot(id:string,args:Record<string,unknown>) {
+    const contract=this.store.contract(id);
+    if(!supportsBoundResponsibility(contract))return this.authorize(id,args.obligationId);
+    const {source,member,run}=this.actor(id);
+    if(contract.primarySourceId!==source.id)conflict(boundResponsibilityError);
+    const roots=this.forSource(source.id).filter(o=>!o.parentId && !ended(o) && o.conversationId===run.conversationId &&
+      o.currentSourceId===source.id && same(o.owner,member));
+    if(roots.length!==1)conflict(boundResponsibilityError);
+    const root=roots[0]!;
+    const explicit=Object.hasOwn(args,'obligationId');
+    if(explicit && (typeof args.obligationId!=='string' || !args.obligationId.trim() || args.obligationId.trim()!==root.id))
+      conflict(boundResponsibilityError);
+    if(root.responsibilityReferencePolicy!=='bound-v1') {
+      if(!explicit)conflict(legacyResponsibilityReferenceError);
+    } else if(root.followupPolicy!=='atomic-followup-v1' || root.reportOutcomeReviewPolicy!=='explicit-v1')conflict(boundResponsibilityError);
+    return this.authorize(id,root.id);
+  }
+  /** Advisory projection and write precondition share these exact checks. */
+  private reportReviewAvailability(id:string,parent:Obligation,child:Obligation|undefined,reportRevision:unknown):ReportReviewAvailability {
+    const deny=(unavailableReason:SafeToolDiagnosticCode):ReportReviewAvailability=>({allowedDecisions:[],unavailableReason});
+    const c=this.store.contract(id);
+    // Establish authority and relationship before exposing edition/state errors.
+    try {
+      if(this.boundRoot(id,{obligationId:parent.id}).o.id!==parent.id) return deny('report_unavailable');
+    } catch(error) { if(!(error instanceof AppError))throw error; return deny('report_review_unavailable'); }
+    if(!child || child.conversationId!==parent.conversationId || child.parentId!==parent.id ||
+       !child.returnTo || !same(child.returnTo,parent.owner) || this.latestChild(parent)?.id!==child.id ||
+       c.toolGuidancePolicy!=='capability-v1' || parent.toolGuidancePolicy!=='capability-v1' || child.toolGuidancePolicy!=='capability-v1' ||
+       parent.responsibilityReferencePolicy==='bound-v1' && child.responsibilityReferencePolicy!=='bound-v1') return deny('report_unavailable');
+    if(!deriveToolCapabilities({...c,memberContextMode:runtimeMemberContextMode(c.memberContext)}).mayReviewReport ||
+       !c.reportAcceptancePolicy || !parent.reportAcceptancePolicy || !child.reportAcceptancePolicy || parent.parentId || parent.state!=='open')
+      return deny('report_review_unavailable');
+    try {
+      this.assertAtomicWakeAuthority(child);
+      if(!same(child.owner,this.endpoint(child.conversationId,child.owner.memberId)))return deny('report_unavailable');
+    } catch(error) { if(!(error instanceof AppError))throw error; return deny('report_unavailable'); }
+    const receipt=child.reportReceipts?.at(-1);
+    if(!receipt || !child.report || child.report.invocationId!==receipt.report.invocationId) return deny('report_not_pending');
+    if(receipt.reportRevision!==reportRevision) return deny('report_revision_stale');
+    if(receipt.decision) return deny('report_already_decided');
+    if(child.state!=='awaiting_acceptance') return deny('report_not_pending');
+    if(parent.reportOutcomeReviewPolicy==='explicit-v1' &&
+       (c.reportOutcomeReviewPolicy!=='explicit-v1' || child.reportOutcomeReviewPolicy!=='explicit-v1')) return deny('report_review_unavailable');
+    if(child.projectReview) {
+      try {
+        this.checkProjectIdentity(child);
+        if(!this.store.artifacts.get<SourceWork>('cc_sources',child.originSourceId).projectReview) throw safeToolDiagnostic('project_review_authority_changed');
+      } catch(error) {
+        if(!(error instanceof AppError))throw error;
+        // Reading/accepting an already delivered historical conclusion does not
+        // grant permission to perform further project work.
+        return {allowedDecisions:['accept'],decisionUnavailableReasons:{supplement:'project_review_authority_changed',rework:'project_review_authority_changed'}};
+      }
+    }
+    return {allowedDecisions:['accept','supplement','rework']};
+  }
   private reviewReport(id: string, args: Record<string,unknown>) {
-    const {o:parent,run} = this.authorize(id,args.obligationId);
-    const child = this.row(parent.conversationId,value(args.childId,'子责任编号',100));
+    const {o:parent,run} = this.boundRoot(id,args);
+    const guided=this.store.contract(id).toolGuidancePolicy==='capability-v1' && parent.toolGuidancePolicy==='capability-v1';
+    // Missing, foreign and unrelated child IDs have one public diagnostic.
+    const candidate=guided ? this.raw(parent.conversationId).find(child=>child.id===args.childId && child.parentId===parent.id) : undefined;
+    if(guided && !candidate)throw safeToolDiagnostic('report_unavailable');
+    const child = candidate ?? this.row(parent.conversationId,value(args.childId,'子责任编号',100));
     const receipt = child.reportReceipts?.at(-1);
-    if (!this.store.contract(id).reportAcceptancePolicy || !parent.reportAcceptancePolicy || !child.reportAcceptancePolicy ||
+    if(guided) {
+      const availability=this.reportReviewAvailability(id,parent,child,args.reportRevision);
+      if(availability.unavailableReason)throw safeToolDiagnostic(availability.unavailableReason);
+      const kind=args.decision;
+      if((kind==='accept' || kind==='supplement' || kind==='rework') && !availability.allowedDecisions.includes(kind))
+        throw safeToolDiagnostic(availability.decisionUnavailableReasons?.[kind] ?? 'report_review_unavailable');
+    } else {
+      if(parent.responsibilityReferencePolicy==='bound-v1' && child.responsibilityReferencePolicy!=='bound-v1')conflict(boundResponsibilityError);
+      if (!this.store.contract(id).reportAcceptancePolicy || !parent.reportAcceptancePolicy || !child.reportAcceptancePolicy ||
         parent.parentId || parent.state !== 'open' || child.parentId !== parent.id || child.state !== 'awaiting_acceptance' ||
         !child.returnTo || !same(child.returnTo,parent.owner) || !receipt || receipt.decision ||
         receipt.reportRevision !== args.reportRevision || child.report?.invocationId !== receipt.report.invocationId)
-      conflict('请在原委托中验收当前送达且尚未决定的报告版本。');
+        conflict('请在原委托中验收当前送达且尚未决定的报告版本。');
+    }
+    if(!receipt)throw safeToolDiagnostic('report_not_pending'); // already guarded; keep the invariant explicit.
     const kind = args.decision, reason = value(args.reason,'验收决定依据');
     if (kind !== 'accept' && kind !== 'supplement' && kind !== 'rework') conflict('请选择接受、退回补充或要求返工。');
-    receipt.decision = {kind,reason,invocationId:run.id,decidedAt:now()};
+    const explicitOutcomeReview = parent.reportOutcomeReviewPolicy === 'explicit-v1';
+    const reviewedOutcome = args.reviewedOutcome;
+    if (explicitOutcomeReview) {
+      if (this.store.contract(id).reportOutcomeReviewPolicy !== 'explicit-v1' || child.reportOutcomeReviewPolicy !== 'explicit-v1')
+        conflict('当前报告结论核对契约不完整，请核查原委托的冻结执行。');
+      if (reviewedOutcome !== undefined && (typeof reviewedOutcome !== 'string' || !['passed','failed','blocked'].includes(reviewedOutcome)))
+        conflict('reviewedOutcome 必须是 passed、failed 或 blocked，表示受验对象的结论。');
+      if (kind === 'accept' && reviewedOutcome === undefined)
+        conflict('接受报告时请显式填写 reviewedOutcome，判断受验对象是否符合约定；报告完整或执行成功不代表对象通过。');
+      if (kind === 'accept' && reviewedOutcome !== receipt.report.outcome)
+        conflict('reviewedOutcome 与当前报告 outcome 不一致。请沿同一 childId 选择 supplement，要求作者更正本报告版次的结论，再验收；不要改写旧报告。');
+    }
+    const assessment=this.verificationAssessment(id,child,args.verification);
+    const verification=child.verification?this.verificationCall(()=>recordVerificationReview(child.verification!,receipt.report.verification!,
+      {...assessment!,decision:kind,reason},{memberId:run.memberId,invocationId:id})):undefined;
+    if(verification&&reviewedOutcome!==undefined&&reviewedOutcome!==verification.assessment.outcome)throw safeToolDiagnostic('verification_outcome_mismatch');
+    receipt.decision = {...(verification&&{verification}),kind,reason,...(explicitOutcomeReview && reviewedOutcome !== undefined && {reviewedOutcome:reviewedOutcome as ObligationReport['outcome']}),invocationId:run.id,decidedAt:now()};
     if (kind === 'accept') {
       child.state = 'delivered';
       this.save(child,'report_accepted');
@@ -521,8 +855,180 @@ export class ObligationService {
     return child;
   }
 
+  /** A retry can only point at the original, public, still-readable material. */
+  private reviewMaterial(id:string,parent:Obligation,child:Obligation,callId?:string) {
+    const c=this.store.contract(id);
+    if(!supportsReportRetry(c)||child.projectReview||child.parentId!==parent.id||!child.returnTo||
+       !same(parent.owner,child.returnTo)||this.latestChild(parent)?.id!==child.id)return;
+    try {
+      this.assertAtomicWakeAuthority(child);
+      const original=this.store.artifacts.get<SourceWork>('cc_sources',child.originSourceId);
+      if(!child.reviewOrigin||original.progressPolicy!=='adaptive-v1'||original.kind!=='a2a'||original.content!==child.goal||
+         original.projectReview||original.projectWork||original.parentInvocationId!==child.originInvocationId||
+         original.authorMemberId!==parent.owner.memberId||original.requestedTargets.length!==1||
+         original.requestedTargets[0]!==child.owner.memberId||!child.version||
+         !same(child.owner,this.endpoint(child.conversationId,child.owner.memberId)))return;
+      const author=this.store.contract(child.originInvocationId);
+      if(author.progressPolicy!=='adaptive-v1'||author.roomMember?.id!==parent.owner.instanceId||
+         author.roomMember.generation!==parent.owner.generation)return;
+      const basis=child.versionBasis;
+      if(basis?.kind==='request'&&(basis.sourceId!==original.id||basis.revision!==original.revision||
+          basis.digest!==this.store.sourceDigest(original)))return;
+      if(basis?.kind!=='request'&&basis?.kind!=='member')return;
+      const material={originalRequest:original.content,acceptance:child.acceptance,reviewer:child.owner.memberId,retryAvailable:false};
+      if(child.state!=='blocked'||child.report||child.reportReceipts?.length||child.reportSubmissions?.length||
+         !['blocked','open'].includes(parent.state)||parent.parentId||parent.delivery||parent.activeGroupId||
+         parent.externalOperation||parent.decisionRoundId||parent.wait&&!parent.wait.firedAt||
+         this.store.responsibilityActions.unresolvedFor(parent,{...(callId&&{excludeAttempt:{invocationId:id,callId}})}).length)
+        return material;
+      this.requireReleased(child);
+      const prior=this.store.db.prepare('SELECT response_id FROM cc_deliveries WHERE source_id=? AND member_id=? AND status=\'consumed\'')
+        .get(child.currentSourceId,child.owner.memberId);
+      if(typeof prior?.response_id!=='string')return material;
+      const run=this.store.invocation(this.store.response(prior.response_id).invocationId),contract=this.store.contract(run.id);
+      const source=this.store.artifacts.get<SourceWork>('cc_sources',child.currentSourceId);
+      if(!terminal.has(run.status)||run.cancelRevision||run.status==='cancelled'||run.recoveryState==='pending'||run.teardown!=='confirmed'||
+         run.conversationId!==child.conversationId||run.memberId!==child.owner.memberId||run.responseId!==prior.response_id||
+         run.executionClose&&run.executionClose.phase!=='released'||contract.primarySourceId!==source.id||
+         contract.progressPolicy!=='adaptive-v1'||source.progressPolicy!=='adaptive-v1'||
+         contract.sourceRevision!==source.revision||contract.sourceDigest!==this.store.sourceDigest(source)||
+         run.roomMember?.id!==child.owner.instanceId||run.roomMember.generation!==child.owner.generation)return material;
+      if(child.verificationMaterials){
+        const materials=new VerificationMaterials(this.store);
+        for(const member of [child.owner,parent.owner])materials.validate(child.verificationMaterials,child.conversationId,member.memberId);
+      }
+      return {...material,retryAvailable:true};
+    }catch(error){if(!(error instanceof AppError))throw error;return;}
+  }
+
+  private retryReport(id:string,args:Record<string,unknown>,callId:string) {
+    const {o:parent}=this.boundRoot(id,args),child=this.latestChild(parent);
+    if(!child||child.id!==args.childId||!this.reviewMaterial(id,parent,child,callId)?.retryAvailable)
+      throw safeToolDiagnostic('report_retry_unavailable');
+    const reason=value(args.reason,'重试说明'),previousSourceId=child.currentSourceId;
+    // wake() includes the immutable child.goal verbatim. The reason is not a
+    // replacement for the material or the acceptance criteria.
+    this.wake(child,'原稿评审重试。受验版本：'+child.version+'。原验收条件：'+child.acceptance+
+      '。重试说明：'+reason+'。请核对已有结果，勿重复未知操作。用 obligation_list 查看可复用草稿。',id);
+    (child.reportRetries??=[]).push({previousSourceId,sourceId:child.currentSourceId,requesterInvocationId:id,reason,startedAt:now()});
+    child.reportSourceId=child.currentSourceId;child.state='open';delete child.reason;delete child.blockedReturnSourceId;
+    parent.state='delegated';delete parent.reason;delete parent.blockedReturnSourceId;
+    this.save(child,'report_retry_requested');this.save(parent,'waiting_for_child',child.id);
+    return {obligation:child,childId:child.id,sourceId:child.currentSourceId,version:child.version,state:'queued',
+      instruction:'已沿原委托和原受验版本排队。请结束本轮，等待原报告者回报。'};
+  }
+
+  private reportContinuationAvailability(id:string,parent:Obligation,child:Obligation|undefined,reportRevision:unknown):ReportContinuationAvailability {
+    const remaining=Math.max(0,4-(parent.reportContinuationCount ?? 0));
+    const deny=(unavailableReason:SafeToolDiagnosticCode):ReportContinuationAvailability=>({allowed:false,remaining,unavailableReason});
+    const c=this.store.contract(id);
+    try {
+      if(this.boundRoot(id,{obligationId:parent.id}).o.id!==parent.id || !supportsReportContinuation(c) ||
+         !deriveToolCapabilities({...c,memberContextMode:runtimeMemberContextMode(c.memberContext)}).mayContinueReport ||
+         parent.reportContinuationPolicy!=='same-child-v1' || parent.toolGuidancePolicy!=='capability-v1' ||
+         parent.parentId || parent.state!=='open' || !child || child.parentId!==parent.id || child.conversationId!==parent.conversationId ||
+         child.reportContinuationPolicy!=='same-child-v1' || child.toolGuidancePolicy!=='capability-v1' ||
+         !child.returnTo || !same(child.returnTo,parent.owner) || this.latestChild(parent)?.id!==child.id)
+        return deny('report_continuation_unavailable');
+      this.assertAtomicWakeAuthority(parent);this.assertAtomicWakeAuthority(child);
+      if(!same(child.owner,this.endpoint(child.conversationId,child.owner.memberId)))return deny('report_continuation_unavailable');
+      for(const o of [parent,child]) {
+        if(o.followupPolicy!=='atomic-followup-v1' || o.reportAcceptancePolicy!=='owner-review-v1' ||
+           o.reportOutcomeReviewPolicy!=='explicit-v1' || o.responsibilityReferencePolicy!=='bound-v1')return deny('report_continuation_unavailable');
+        for(const sourceId of new Set([o.originSourceId,o.currentSourceId])){
+          const source=this.store.artifacts.get<SourceWork>('cc_sources',sourceId);
+          if(source.reportContinuationPolicy!=='same-child-v1' || source.toolGuidancePolicy!=='capability-v1')return deny('report_continuation_unavailable');
+        }
+      }
+    } catch(error) {if(!(error instanceof AppError))throw error;return deny('report_continuation_unavailable');}
+    const receipt=child.reportReceipts?.at(-1);
+    if(!receipt || !child.report || child.report.invocationId!==receipt.report.invocationId ||
+       receipt.reportRevision!==reportRevision)return deny('report_revision_stale');
+    if(child.state!=='delivered' || receipt.decision?.kind!=='accept')return deny('report_continuation_not_accepted');
+    if(!remaining)return deny('report_continuation_limit');
+    if(parent.delivery || parent.activeGroupId || (parent.wait && !parent.wait.firedAt) ||
+       this.raw(parent.conversationId).some(other=>other.parentId===parent.id && other.id!==child.id && !ended(other) && other.state!=='blocked'))
+      return deny('report_continuation_conflict');
+    if(parent.decisionRoundId){
+      const row=this.store.db.prepare('SELECT value FROM cc_opinion_rounds WHERE id=? AND conversation_id=?').get(parent.decisionRoundId,parent.conversationId) as {value:string}|undefined;
+      if(!row || ['collecting','ready'].includes((JSON.parse(row.value) as OpinionRound).state))return deny('report_continuation_conflict');
+    }
+    try {
+      this.requireReleased(child);
+      const reportRun=this.store.invocation(receipt.report.invocationId),reportContract=this.store.contract(reportRun.id);
+      const reportSource=this.store.artifacts.get<SourceWork>('cc_sources',child.reportSourceId ?? child.originSourceId);
+      const firstContract=this.store.contract(child.reportReceipts![0]!.report.invocationId);
+      const originSource=this.store.artifacts.get<SourceWork>('cc_sources',child.originSourceId);
+      if(reportRun.status!=='succeeded' || reportRun.teardown!=='confirmed' || reportRun.acceptance!=='accepted' ||
+         reportContract.primarySourceId!==(child.reportSourceId ?? child.originSourceId) ||
+         reportContract.reportContinuationPolicy!=='same-child-v1' || reportRun.roomMember?.id!==child.owner.instanceId ||
+         reportRun.roomMember.generation!==child.owner.generation || reportContract.sourceRevision!==reportSource.revision ||
+         reportContract.sourceDigest!==this.store.sourceDigest(reportSource) || firstContract.primarySourceId!==originSource.id ||
+         firstContract.sourceRevision!==originSource.revision || firstContract.sourceDigest!==this.store.sourceDigest(originSource) ||
+         firstContract.reportContinuationPolicy!=='same-child-v1' ||
+         canonical(reportContract.projectReview)!==canonical(reportSource.projectReview) ||
+         canonical(firstContract.projectReview)!==canonical(originSource.projectReview))return deny('report_continuation_unavailable');
+      if(child.projectReview){
+        this.checkProjectIdentity(child);
+        if(!this.store.artifacts.get<SourceWork>('cc_sources',child.originSourceId).projectReview)return deny('project_review_authority_changed');
+      }
+    } catch(error){if(!(error instanceof AppError))throw error;return deny(child.projectReview?'project_review_authority_changed':'report_continuation_conflict');}
+    return {allowed:true,remaining,...(child.projectReview && {projectSnapshotCheckRequired:true})};
+  }
+
+  private prepareReportContinuation(id:string,args:Record<string,unknown>) {
+    const {o:parent}=this.boundRoot(id,args);
+    const child=this.raw(parent.conversationId).find(o=>o.id===args.childId && o.parentId===parent.id);
+    const availability=this.reportContinuationAvailability(id,parent,child,args.reportRevision);
+    if(!availability.allowed)throw safeToolDiagnostic(availability.unavailableReason ?? 'report_continuation_unavailable');
+    if(!child)throw safeToolDiagnostic('report_continuation_unavailable');
+    const scope=child.projectReview?this.store.artifacts.get<SourceWork>('cc_sources',child.originSourceId).projectReview:undefined;
+    const sources=[...new Set([parent.originSourceId,parent.currentSourceId,child.originSourceId,child.currentSourceId])].map(sourceId=>{
+      const source=this.store.artifacts.get<SourceWork>('cc_sources',sourceId);
+      return {id:source.id,revision:source.revision,digest:this.store.sourceDigest(source)};
+    });
+    const fingerprint=canonical({parentId:parent.id,parentRevision:parent.revision,childId:child.id,childRevision:child.revision,
+      version:child.version,reportRevision:args.reportRevision,owner:parent.owner,reporter:child.owner,scope,sources});
+    return {parent,child,scope,fingerprint};
+  }
+
+  /** Async file preflight never holds the SQLite transaction or changes domain state. */
+  async continueReport(id:string,args:Record<string,unknown>,callId:string,signal?:AbortSignal) {
+    this.actor(id);this.store.visibility.assertTool(id,'obligation_continue_report');
+    if(!supportsReportContinuation(this.store.contract(id)))throw safeToolDiagnostic('report_continuation_unavailable');
+    if(Object.keys(args).some(key=>!['obligationId','childId','reportRevision','reason'].includes(key)))
+      throw new AppError(400,'报告续办只接受当前主责任、子责任、报告版次和补充要求。');
+    const reason=value(args.reason,'续办要求'),key='obligation-tool:'+id+':'+value(callId,'调用编号',160),input={name:'obligation_continue_report',args};
+    const prior=()=>this.store.db.prepare('SELECT 1 FROM cc_commands WHERE request_id=?').get(key);
+    const replay=()=>this.port.command(key,input,()=>{throw new AppError(409,'原续办回执已变化。');}).result;
+    const initial=this.port.tx(()=>prior()?{replayed:true as const,result:replay()}:{replayed:false as const,...this.prepareReportContinuation(id,args)});
+    if(initial.replayed)return initial.result;
+    signal?.throwIfAborted();
+    if(initial.child.projectReview){
+      try{await this.currentVersion(initial.child,signal);}
+      catch(error){signal?.throwIfAborted();if(!(error instanceof AppError))throw error;throw safeToolDiagnostic('report_continuation_snapshot_changed');}
+    }
+    signal?.throwIfAborted();
+    return this.port.tx(()=>this.port.command(key,input,()=>{
+      signal?.throwIfAborted();
+      const current=this.prepareReportContinuation(id,args);
+      if(current.fingerprint!==initial.fingerprint)throw safeToolDiagnostic('report_continuation_changed');
+      const {parent,child,scope}=current,previousSourceId=child.currentSourceId,round=(child.reportRound ?? 1)+1;
+      this.wake(child,'原报告第 '+args.reportRevision+' 版已接受；本次是同一受验版本的第 '+round+' 轮补充，不改写旧报告或决定。受验版本：'+child.version+'。补充要求：'+reason,id,scope);
+      (child.reportContinuations ??= []).push({round,fromReportRevision:args.reportRevision as number,sourceId:child.currentSourceId,
+        previousSourceId,requesterInvocationId:id,reason,startedAt:now()});
+      child.reportRound=round;child.reportSourceId=child.currentSourceId;child.state='open';
+      delete child.report;delete child.reason;delete child.blockedReturnSourceId;
+      parent.reportContinuationCount=(parent.reportContinuationCount ?? 0)+1;parent.state='delegated';delete parent.reason;
+      this.save(child,'report_continued');this.save(parent,'waiting_for_child',child.id);
+      return {obligation:child,obligationId:parent.id,childId:child.id,sourceId:child.currentSourceId,round,
+        continuedFromReportRevision:args.reportRevision,remaining:4-parent.reportContinuationCount,state:'queued',
+        instruction:'已沿原子委托登记新一轮补充，旧报告与验收决定保留。请结束本轮，等待原报告者回报。'};
+    }).result);
+  }
+
   private deliver(id: string, args: Record<string,unknown>) {
-    const {o} = this.authorize(id,args.obligationId);
+    const {o} = this.boundRoot(id,args);
     if (o.parentId || o.state !== 'open') conflict('当前责任尚不具备最终交付条件。');
     if(o.externalOperation && (o.externalOperation.stage!=='recorded' || !o.externalOperation.receipt ||
       !value(args.summary,'最终交付').includes(o.externalOperation.receipt))) conflict('交付需要核实的外部回执，并在摘要中列出回执编号。');
@@ -538,7 +1044,15 @@ export class ObligationService {
       checkItemEvidence(this.publicText(args.summary),c.itemEvidenceField,this.itemMaterials(id,c.itemEvidenceField,o),c.itemNames);
     }
     const last = this.raw(o.conversationId).filter(x => x.parentId === o.id).at(-1);
-    if (last && (last.state !== 'delivered' || (!last.reportAcceptancePolicy || last.projectReview || last.requiredOutcome) && last.report?.outcome !== 'passed')) conflict('子委托未通过，不能完成最终交付。');
+    if (last && (last.state !== 'delivered' || (!last.reportAcceptancePolicy || last.projectReview || last.requiredOutcome) && last.report?.outcome !== 'passed')) {
+      if(c.toolGuidancePolicy==='capability-v1' && o.toolGuidancePolicy==='capability-v1')throw safeToolDiagnostic('report_subject_not_passed');
+      conflict('子委托未通过，不能完成最终交付。');
+    }
+    if(last?.verification){
+      const result=this.verificationCall(()=>evaluateVerificationGates(last.verification,last.report?.verification,last.reportReceipts?.at(-1)?.decision?.verification,
+        last.projectReview?{mode:'project',requiredOutcome:last.requiredOutcome,project:{mapping:'unmapped'}}:{mode:'ordinary',requiredOutcome:last.requiredOutcome}));
+      if(result.status!=='pass')throw safeToolDiagnostic('verification_delivery_blocked');
+    }
     const turn=this.store.contract(o.originInvocationId).roomRuleTurn;
     if(!o.parentId && turn?.kind==='host' && turn.openingPolicy==='receipt-v1' &&
        !this.store.roomRules.ownsPublicRoot(o.id,o.conversationId,o.owner.memberId,o.owner.instanceId))
@@ -566,6 +1080,18 @@ export class ObligationService {
     if(turn?.kind==='host' && turn.openingPolicy==='receipt-v1' &&
        !this.store.cooperation.groups(o.conversationId).some(g=>g.contract?.obligationId===o.id))
       conflict('首轮玩家邀请尚未登记，请用规则工具开局并发送首轮征询。');
+    const explicitWait = supportsExplicitWait(this.store.contract(id));
+    let plan: ObligationWaitPlan | undefined;
+    if (explicitWait) {
+      const input = args.plan;
+      if (!input || typeof input !== 'object' || Array.isArray(input)) conflict('等待须填写 plan，分别说明当前进展、接回后工作和期限依据。');
+      const data = input as Record<string,unknown>;
+      if (Object.keys(data).some(k=>!['currentStatus','resumeAction','deadlineBasis','deadlineReason'].includes(k)) ||
+          !['currentStatus','resumeAction','deadlineReason'].every(k=>typeof data[k]==='string' && (data[k] as string).trim().length>0 && (data[k] as string).length<=2000) ||
+          (data.deadlineBasis !== 'user_deadline' && data.deadlineBasis !== 'member_checkpoint'))
+        conflict('plan 必须包含 currentStatus、resumeAction、deadlineBasis 和 deadlineReason；期限性质只能是 user_deadline 或 member_checkpoint，三个说明均需在 1–2000 字内。');
+      plan = {currentStatus:(data.currentStatus as string).trim(),resumeAction:(data.resumeAction as string).trim(),deadlineBasis:data.deadlineBasis as ObligationWaitPlan['deadlineBasis'],deadlineReason:(data.deadlineReason as string).trim()};
+    }
     const deadline = value(args.deadline,'截止时间',64), condition = value(args.condition,'等待条件');
     const durable = this.store.contract(id).continuationPolicy === 'durable-v1';
     const kind = args.kind === undefined && durable ? 'event' : args.kind;
@@ -577,39 +1103,77 @@ export class ObligationService {
     if (!Number.isFinite(Date.parse(deadline)) || Date.parse(deadline) <= this.clock()) conflict('请指定未来的有效截止时间。');
     if (kind && (o.waitCount ?? 0) >= 16) return this.block(o,'已连续登记 16 次等待，请负责人核对进展。');
     if (kind) o.waitCount = (o.waitCount ?? 0) + 1;
-    o.wait = {id:randomUUID(), condition, deadline:new Date(deadline).toISOString(),
+    o.wait = {...(plan && {plan}),...(this.store.contract(id).followupPolicy && {followupPolicy:this.store.contract(id).followupPolicy,sourceId:o.currentSourceId}),id:randomUUID(), condition, deadline:new Date(deadline).toISOString(),
       ...(kind && {kind, returnTo:{...o.owner}, ownerRevision:o.ownerRevision})};
     o.state = 'waiting';
     return this.save(o,'waiting');
   }
   tool(id: string, name: string, args: Record<string,unknown>, callId: string) {
     this.actor(id);
+    this.store.responsibilityActions.assertCanAdvance(id,name,callId);
     const keys:Record<string,string[]> = {obligation_list:[],obligation_open:['goal','acceptance'],obligation_handoff:['obligationId','targetMemberId','reason'],obligation_report:['obligationId','version','outcome','summary','evidenceId'],obligation_review_report:['obligationId','childId','reportRevision','decision','reason'],obligation_deliver:['obligationId','summary','publication'],obligation_wait:['obligationId','condition','deadline','kind']};
+    const atomic = this.store.contract(id).followupPolicy === 'atomic-followup-v1';
+    if (atomic) keys.obligation_wait!.push('goal');
+    if(supportsFullReport(this.store.contract(id)))keys.obligation_report!.push('content','findings','draftOperationId');
+    if(supportsReportRetry(this.store.contract(id)))keys.obligation_retry_report=['childId','reason'];
+    if(this.store.contract(id).verificationPolicy==='verification-v1'){keys.obligation_report!.push('verification');keys.obligation_review_report!.push('verification');}
+    if (atomic && supportsExplicitWait(this.store.contract(id))) keys.obligation_wait!.push('plan');
+    if (atomic && this.store.contract(id).reportOutcomeReviewPolicy === 'explicit-v1') keys.obligation_review_report!.push('reviewedOutcome');
     if(name==='obligation_deliver' && this.store.contract(id).itemEvidenceField)keys.obligation_deliver!.push('missingEvidence');
     if (!keys[name] || Object.keys(args).some(k => !keys[name]!.includes(k))) throw new AppError(400,'责任工具参数无效；身份与执行只能由平台提供。');
     if (name === 'obligation_list') {
-      const obligations = this.context(id);
+      const obligations = this.context(id).map(o=>{
+        if(!o.parentId||!supportsFullReport(this.store.contract(id)))return o;
+        const reportDraft=this.store.responsibilityActions.reportDraft(o);
+        if(!reportDraft)return o;
+        this.assertAtomicWakeAuthority(o);
+        this.validateInvocation(id);
+        return {...o,reportDraft};
+      });
+      const contract=this.store.contract(id), guided=contract.toolGuidancePolicy==='capability-v1';
       const receipts = obligations.filter(o => !o.parentId).flatMap(o => this.raw(o.conversationId)
         .filter(child => child.parentId === o.id && child.report && (child.reportAcceptancePolicy
           ? child.reportReceipts?.at(-1)?.report.invocationId === child.report.invocationId
           : ended(child) || child.state === 'blocked'))
-        .map(child => ({obligationId:o.id,childId:child.id,version:child.version,state:child.state,report:child.report,
-          ...(child.reportReceipts?.length && {reportRevision:child.reportReceipts.at(-1)!.reportRevision, decision:child.reportReceipts.at(-1)!.decision})})));
+        .map(child => ({obligationId:o.id,childId:child.id,version:child.version,state:child.state,report:child.report,...(child.verification&&{verification:child.verification}),
+          ...(child.reportReceipts?.length && {reportRevision:child.reportReceipts.at(-1)!.reportRevision, decision:child.reportReceipts.at(-1)!.decision}),
+          ...(guided && o.toolGuidancePolicy==='capability-v1' && child.toolGuidancePolicy==='capability-v1' && {
+            projectReview:!!child.projectReview,decisionLocked:!!child.reportReceipts?.at(-1)?.decision,
+            ...this.reportReviewAvailability(id,o,child,child.reportReceipts?.at(-1)?.reportRevision)
+          }),
+          ...(contract.reportContinuationPolicy==='same-child-v1' && o.reportContinuationPolicy==='same-child-v1' && child.reportContinuationPolicy==='same-child-v1' && {
+            continuation:this.reportContinuationAvailability(id,o,child,child.reportReceipts?.at(-1)?.reportRevision)
+          })})));
+      const capabilities=guided ? {capabilities:{...deriveToolCapabilities({...contract,member:contract.memberSnapshot,
+        memberContextMode:runtimeMemberContextMode(contract.memberContext)}),projectionOnly:true,authorityRecheckedOnCall:true}} : {};
+      const verificationMaterials=contract.verificationPolicy==='verification-v1'?{verificationMaterials:new VerificationMaterials(this.store).catalog(id)}:{};
+      const operationDetails = contract.actionCustodyPolicy==='exact-action-v1' ? {operationRecords:this.store.responsibilityActions.listForInvocation(id)} : {};
+      const actionDetails = atomic ? {actions: obligations.filter(o => !o.parentId).flatMap(o => {
+        const actions: Record<string,unknown>[] = this.raw(o.conversationId).filter(child => child.parentId === o.id && child.followupPolicy === 'atomic-followup-v1')
+          .map(child => ({actionId:child.originSourceId,sourceId:child.originSourceId,obligationId:o.id,childId:child.id,
+            obligationState:child.state,version:child.version,versionBasis:child.versionBasis,
+            ...this.reviewMaterial(id,o,child)}));
+        if (o.wait?.followupPolicy === 'atomic-followup-v1') actions.push({actionId:o.wait.id,waitId:o.wait.id,
+          sourceId:o.wait.sourceId,obligationId:o.id,obligationState:o.state,condition:o.wait.condition,deadline:o.wait.deadline,...(o.wait.plan && {plan:o.wait.plan}),
+          ...(o.wait.firedAt && {firedAt:o.wait.firedAt}), ...(o.wait.resolution && {resolution:o.wait.resolution})});
+        return actions;
+      })} : {};
       if(receipts.length && this.store.contract(id).deliveryEvidencePolicy==='source-grounded-v1') return {
-        obligations,receipts,
+        obligations,receipts,...actionDetails,...operationDetails,...capabilities,...verificationMaterials,
         reportGuidance:'按 version 核对回报对应哪一版。authority 为 member 时，summary 是署名成员对该版本的回报；需要以原件为依据的结论，还要核对你实际可读的材料。authority 为 project_test 时，平台核验了该版本约定检查的回执，适用范围限于实际检查。'
       };
-      return {obligations,receipts};
+      return {obligations,receipts,...actionDetails,...operationDetails,...capabilities,...verificationMaterials};
     }
     const key = value(callId,'调用编号',160);
     return this.port.tx(() => this.port.command('obligation-tool:' + id + ':' + key,{name,args},() => {
+      if (name === 'obligation_retry_report') return this.retryReport(id,args,key);
       if (name === 'obligation_handoff') {
         if (this.store.contract(id).handoffPolicy !== 'consent-v2') throw new AppError(403,'本轮冻结的工具契约不支持按委托交班。');
         const {o} = this.authorize(id,args.obligationId);
         if (o.parentId || !o.taskId || o.state !== 'open') conflict('仅开放的主委托可发起整项交班。');
         const t = this.store.tasks.getTask(o.taskId);
         const {handoff} = this.store.tasks.handoff(t.id,{requestId:randomUUID(),expectedRevision:t.revision,expectedOwnerRevision:o.ownerRevision!,
-          targetMemberId:value(args.targetMemberId,'候选成员',100),reason:value(args.reason,'交班说明')},id);
+          targetMemberId:value(args.targetMemberId,'候选成员',100),reason:value(args.reason,'交班说明')},id,callId);
         if (handoff.offer?.obligationId !== o.id) conflict('交班邀请未与原委托绑定。');
         return {obligation:o,handoff};
       }
@@ -619,7 +1183,11 @@ export class ObligationService {
         case 'obligation_report': obligation = this.report(id,args); break;
         case 'obligation_review_report': obligation = this.reviewReport(id,args); break;
         case 'obligation_deliver': obligation = this.deliver(id,args); break;
-        case 'obligation_wait': obligation = this.wait(id,args); break;
+        case 'obligation_wait': {
+          const root = atomic ? this.atomicRoot(id,args,key) : undefined;
+          obligation = this.wait(id,root ? {...args,obligationId:root.id} : args);
+          break;
+        }
         default: throw new AppError(400,'未知责任工具。');
       }
       if(name==='obligation_deliver' && args.missingEvidence!==undefined) return {obligation,needsEvidence:true,
@@ -632,6 +1200,11 @@ export class ObligationService {
         instruction:'把 finalReplyMarker 原样放在本轮最终公开答复的独立一行。平台将其展开为已登记的交付原文。可在其他行补充说明。',
         obligation,
       };
+      if (atomic && name === 'obligation_wait') return {obligation,obligationId:obligation.id,state:obligation.state,
+        ...(obligation.state === 'waiting' && obligation.wait && {actionId:obligation.wait.id,waitId:obligation.wait.id,sourceId:obligation.currentSourceId,
+          ...(obligation.wait.plan && {instruction: '等待已登记，原目标尚未完成。请在答复中说明当前进展、你继续负责的工作和期限依据。' +
+            (obligation.wait.kind==='timer' ? '平台将在约定时刻接回你。' : obligation.wait.condition.startsWith('ci:') ? '平台核对已绑定 CI 后接回你。' : obligation.wait.condition.startsWith('package:') ? '平台确认资料包版本后接回你。' : '普通事件不会自动监测文件；材料或结果变化后，用户可在原消息责任卡点“补充实际结果”通知你。') +
+            '收到观察后仍须核对真实材料并执行 plan.resumeAction；到期只会接回核查，不表示条件达成。'})})};
       return {obligation};
     }).result);
   }
@@ -641,11 +1214,73 @@ export class ObligationService {
     o.state = 'blocked'; o.reason = reason; delete o.blockedReturnSourceId; return this.save(o,'blocked');
   }
   private wake(o: Obligation, content: string, parentInvocationId?:string, projectReview?:SourceWork['projectReview']) {
+    this.assertAtomicWakeAuthority(o);
     const owner = this.endpoint(o.conversationId,o.owner.memberId);
     if (!same(o.owner,owner)) conflict('接回成员代次已变化。');
     const source = this.store.admitSource({conversationId:o.conversationId,kind:'job_result',requestedTargets:[owner.memberId], ...(projectReview && {projectReview}), coordinationOriginSourceId:o.originSourceId, ...(parentInvocationId && {parentInvocationId,authorMemberId:this.store.invocation(parentInvocationId).memberId}),
       content:'责任 ' + o.id + ' · ' + o.goal + '\n' + content + '\n请先查询本轮委托，再决定下一步。',depth:0});
     o.currentSourceId = source.id; o.wakeSourceId = source.id; this.link(source.id,o.id);
+  }
+  private waitWake(o: Obligation, content: string) {
+    this.wake(o,content + (o.wait?.plan ? '\n原等待安排：' + JSON.stringify(o.wait.plan) + '\n观察信息仅用于恢复跟进。请核对最新事实和可读原件，再按 resumeAction 继续；原目标和验收条件保持不变，不凭通知认定审批或任务通过。' : ''));
+  }
+  private assertAtomicWakeAuthority(o: Obligation) {
+    if (o.followupPolicy !== 'atomic-followup-v1') return;
+    this.room(o.conversationId);
+    for (const id of new Set([o.originSourceId,o.currentSourceId])) {
+      const source = this.store.artifacts.get<SourceWork>('cc_sources',id);
+      if (source.conversationId !== o.conversationId || source.withdrawnAt || source.visibility ||
+          source.excerptRefs?.length || source.crossRef || source.actionRef || source.publicStatement)
+        conflict('原委托或本轮接回来源已撤回或阅读范围变化，不能继续唤醒。');
+      const delivery = this.store.db.prepare('SELECT status FROM cc_deliveries WHERE source_id=? AND member_id=?').get(id,o.owner.memberId);
+      if (delivery?.status === 'withdrawn') conflict('原责任投递已撤回，不能自动恢复。');
+    }
+    const origin = this.store.artifacts.get<SourceWork>('cc_sources',o.originSourceId), contract = this.store.contract(o.originInvocationId);
+    if(o.reviewOrigin && (origin.progressPolicy!=='adaptive-v1'||o.goal!==origin.content||
+       o.reviewOrigin.sourceRevision!==origin.revision||o.reviewOrigin.sourceDigest!==this.store.sourceDigest(origin)))
+      conflict('原稿或版本已变化，不能沿原委托继续。');
+    if (contract.primarySourceId === origin.id &&
+        (contract.sourceRevision !== origin.revision || contract.sourceDigest !== this.store.sourceDigest(origin)))
+      conflict('原委托的版本已变化，不能沿旧责任唤醒。');
+    if (o.parentId) {
+      const parent = this.row(o.conversationId,o.parentId);
+      if (parent.parentId || ended(parent)) conflict('上游原责任已结束，不能继续处理子委托。');
+      this.assertAtomicWakeAuthority(parent);
+    }
+  }
+  /** Recheck origin authority at admission, launch and every later tool/read boundary. */
+  validateInvocation(id: string) {
+    const c = this.store.contract(id);
+    this.validateVerificationInput(id);
+    if (c.followupPolicy !== 'atomic-followup-v1' || !c.primarySourceId) return;
+    for (const o of this.forSource(c.primarySourceId)) this.assertAtomicWakeAuthority(o);
+  }
+  private restoreReportReturn(parent: Obligation) {
+    if (parent.followupPolicy !== 'atomic-followup-v1' || parent.state !== 'open') return;
+    const child = this.latestChild(parent), receipt = child?.reportReceipts?.at(-1);
+    if (!child || child.state !== 'awaiting_acceptance' || !receipt || receipt.decision ||
+        parent.currentSourceId !== receipt.returnSourceId || parent.wakeSourceId !== receipt.returnSourceId ||
+        !receipt.returnDeliveryId || receipt.returnSourceRevision === undefined || !receipt.returnSourceDigest) return;
+    const existing = this.store.db.prepare('SELECT id FROM cc_deliveries WHERE source_id=? AND member_id=?').get(receipt.returnSourceId,parent.owner.memberId);
+    if (existing) return; // Pending, held and consumed entries all retain their original lifecycle.
+    this.assertAtomicWakeAuthority(parent);
+    this.assertAtomicWakeAuthority(child);
+    if (!child.returnTo || !same(child.returnTo,parent.owner)) conflict('报告原验收人已经变化，不能补送。');
+    const source = this.store.artifacts.get<SourceWork>('cc_sources',receipt.returnSourceId);
+    if (source.kind !== 'job_result' || source.revision !== receipt.returnSourceRevision ||
+        this.store.sourceDigest(source) !== receipt.returnSourceDigest || source.requestedTargets.length !== 1 ||
+        source.requestedTargets[0] !== parent.owner.memberId ||
+        !this.forSource(source.id).some(row => row.id === parent.id)) conflict('报告回程来源与原回执不符，不能补送。');
+    if (this.store.db.prepare('SELECT 1 FROM cc_consumptions WHERE source_id=?').get(source.id) ||
+        this.store.db.prepare("SELECT 1 FROM cc_contracts WHERE json_extract(value,'$.primarySourceId')=?").get(source.id))
+      conflict('报告回程已有消费或执行记录，不能重新投递。');
+    const roomMember = this.store.roomMembers.resolve(parent.conversationId,parent.owner.memberId);
+    if (!roomMember?.active || roomMember.id !== parent.owner.instanceId || roomMember.generation !== parent.owner.generation)
+      conflict('报告接回成员已失效，不能补送。');
+    const delivery: Delivery = {id:receipt.returnDeliveryId,sourceId:source.id,memberId:parent.owner.memberId,roomMember,status:'pending',revision:1};
+    this.store.db.prepare('INSERT INTO cc_deliveries VALUES(?,?,?,?,?,?)').run(delivery.id,source.id,delivery.memberId,null,delivery.status,JSON.stringify(delivery));
+    this.port.event(parent.conversationId,'obligation.report_return_restored',{obligationId:parent.id,childId:child.id,
+      reportRevision:receipt.reportRevision,sourceId:source.id,deliveryId:delivery.id});
   }
   waitForStatement(invocationId:string,slot:string){
     const source=this.store.visibility.primary(invocationId);
@@ -653,6 +1288,7 @@ export class ObligationService {
     if(!roots.length)return;
     if(roots.length!==1)conflict('请在唯一的原委托中邀请成员。');
     const {o}=this.authorize(invocationId,roots[0]!.id);
+    this.store.responsibilityActions.assertCanAdvance(invocationId,'obligation_wait');
     if(o.state!=='open' || o.delivery || o.activeGroupId)conflict('此委托已在等待或交付。');
     o.wait={id:randomUUID(),kind:'event',condition:'等待成员答复后继续原委托',returnTo:{...o.owner},
       ownerRevision:o.ownerRevision,deadline:new Date(this.clock()+30*60_000).toISOString()};
@@ -678,6 +1314,7 @@ export class ObligationService {
   beginGroup(id: string, key: unknown, group: MentionGroup): NonNullable<MentionGroup['contract']> | string {
     if (this.store.contract(id).continuationPolicy !== 'durable-v1') conflict('此次执行尚未启用持续征询。');
     const {o} = this.authorize(id, key);
+    this.store.responsibilityActions.assertCanAdvance(id,'obligation_wait');
     if (o.parentId || o.activeGroupId || !['open', 'blocked'].includes(o.state)) {
       conflict('仅当前负责的开放或待复核主委托可登记持续征询。');
     }
@@ -738,10 +1375,16 @@ export class ObligationService {
       if (parent.taskId && this.store.tasks.getTask(parent.taskId).pendingHandoffId) return;
       const pass = child.state === 'delivered' && child.report?.outcome === 'passed';
       const summary = child.reportAcceptancePolicy ? child.reason : child.report?.summary ?? child.reason;
+      const adaptive=!child.projectReview && this.store.contract(child.originInvocationId).progressPolicy==='adaptive-v1' &&
+        this.store.artifacts.get<SourceWork>('cc_sources',child.originSourceId).progressPolicy==='adaptive-v1';
+      if(adaptive && (!child.returnTo || !same(child.returnTo,parent.owner)))conflict('报告接回身份已变化。');
       this.wake(parent, '子委托 ' + child.id + '，版本 ' + child.version + '。' +
         (summary ?? '没有取得有效结论。') +
-        (pass ? '\n独立核验通过，可决定向用户交付。' : '\n核验未通过，请安排复验或说明阻塞。'));
-      parent.state = pass ? 'open' : 'blocked'; parent.reason = pass ? undefined : '子责任未通过，需要负责人处理。';
+        (pass ? '\n独立核验通过，可决定向用户交付。' : adaptive && !child.report
+          ? '\n尚未取得报告，不能据此判断受评对象。请查 obligation_list 核对原委托、未处置动作及原回执，结果未知时不要重放。明确未提交且可重试时，优先用 obligation_retry_report 沿原稿和固定版本重试，不要重写原稿。'
+          : '\n核验未通过，请安排复验或说明阻塞。'));
+      parent.state = pass ? 'open' : 'blocked'; parent.reason = pass ? undefined :
+        adaptive&&!child.report ? '尚未收到评审报告。'+(summary??'请负责人核查。') : '子责任未通过，需要负责人处理。';
       parent.blockedReturnSourceId = pass ? undefined : parent.currentSourceId;
       this.save(parent,'result_returned',child.id);
     } catch (e) { if (!(e instanceof AppError)) throw e; this.block(parent,'约定的接回成员不可用。'); }
@@ -814,18 +1457,61 @@ export class ObligationService {
       }
     });
   }
+  private checkPendingActions(o:Obligation) {
+    const pending=this.store.responsibilityActions.unresolvedFor(o);
+    const ids=pending.map(a=>a.id).sort();
+    if(JSON.stringify(o.actionAttentionIds??[])!==JSON.stringify(ids)) {
+      if(ids.length)o.actionAttentionIds=ids;else delete o.actionAttentionIds;
+      this.save(o,'action_attention_updated');
+    }
+    return pending;
+  }
+  private failureMessage(o:Obligation,run:CollaborationInvocation) {
+    const c=this.store.contract(run.id);
+    if(c.progressPolicy!=='adaptive-v1'||c.visibility||c.memberContext?.mode==='private'||c.memberContext?.publicStatement||
+       c.primarySourceId!==o.currentSourceId||run.conversationId!==o.conversationId||run.memberId!==o.owner.memberId||
+       run.roomMember?.id!==o.owner.instanceId||run.roomMember.generation!==o.owner.generation)return;
+    const source=this.store.artifacts.get<SourceWork>('cc_sources',o.currentSourceId);
+    if(source.progressPolicy!=='adaptive-v1'||source.withdrawnAt||source.visibility||source.crossRef||source.actionRef||
+       source.excerptRefs?.length||source.publicStatement||c.sourceDigest!==this.store.sourceDigest(source)||
+       c.sourceRevision!==source.revision)return;
+    return latestFailureMessage(this.store.failureEvidence(run.id));
+  }
   private settle(o: Obligation, run: CollaborationInvocation) {
     if (run.status === 'cancelled' || (run.cancelRevision ?? 0) > 0) {
       this.block(o,'准确执行已取消；保留既有结果，等待负责人复核。');
       if (o.parentId) this.returnReport(o);
       return;
     }
+    // A stored service interruption is not a business result. Keep the exact
+    // report/source until inspection settles this invocation; never rerun it.
+    if (o.followupPolicy === 'atomic-followup-v1' &&
+        (run.teardown !== 'confirmed' || run.status === 'interrupted' && run.recoveryState === 'pending')) return;
+    const pendingActions=this.checkPendingActions(o);
     if (o.state === 'delegated' || o.state === 'waiting' || o.state === 'awaiting_acceptance') return;
+    if(pendingActions.length) {
+      const failure=this.failureMessage(o,run) ?? pendingActions.flatMap(a=>a.attempts)
+        .findLast(a=>a.invocationId===run.id&&a.errorDetail)?.errorDetail;
+      this.block(o,(failure?failure+' ':'')+'仍有未核查或未处置的责任动作，请负责人逐项核对原回执；未自动重试。');
+      if(o.parentId)this.returnReport(o);
+      return;
+    }
     if (o.state === 'blocked') return;
     try {
       this.owner(o);
       if (o.currentSourceId !== this.store.contract(run.id).primarySourceId) return;
       if (o.taskId && this.store.tasks.getTask(o.taskId).pendingHandoffId) return;
+      // A terminal failure before acceptance carries no right to act. The platform
+      // can still report a verified observation to this assignment's exact owner.
+      if (o.parentId && run.status==='failed' && run.teardown==='confirmed' && run.acceptance!=='accepted') {
+        const c=this.store.contract(run.id);
+        if(c.roomMember?.active && c.roomMember.id===o.owner.instanceId && c.roomMember.generation===o.owner.generation &&
+           c.roomMember.conversationId===o.conversationId && c.roomMember.memberId===run.memberId &&
+           same(o.owner,this.endpoint(o.conversationId,run.memberId))) {
+          const failure=this.failureMessage(o,run);
+          if(failure)conflict((run.acceptance==='not_accepted'?'本次未被接受。':'尚未确认成员接受本次输入。')+failure);
+        }
+      }
       const {member} = this.actor(run.id,false);
       if (!same(member,o.owner) || !same(member,this.endpoint(o.conversationId,run.memberId))) conflict('责任接手人已失效。');
       if(o.externalOperation?.stage==='unknown' && run.teardown==='confirmed') {
@@ -835,7 +1521,9 @@ export class ObligationService {
         } else this.block(o,'外部结果仍未知。请稍后查询原操作。');
         return;
       }
-      if (run.status !== 'succeeded') conflict(run.error ?? '执行未成功，需要核查原执行。');
+      if (run.status !== 'succeeded') conflict(this.store.contract(run.id).progressPolicy==='adaptive-v1'
+        ? this.failureMessage(o,run)??'执行未成功，具体原因未知，请核查原执行和回执。'
+        : run.error ?? '执行未成功，需要核查原执行。');
       if (run.teardown !== 'confirmed') return;
       if (o.report && o.report.invocationId === run.id) {
         if (o.projectReview && o.report.outcome === 'passed') {
@@ -846,12 +1534,17 @@ export class ObligationService {
           const parent = this.owner(this.row(o.conversationId,o.parentId!));
           if (parent.state !== 'delegated' || !o.returnTo || !same(o.returnTo,parent.owner) || this.latestChild(parent)?.id !== o.id)
             conflict('原验收人或对应子委托已变化，报告暂未送达。');
-          const reportRevision = (o.reportReceipts?.length ?? 0) + 1;
+          const reportRevision = o.followupPolicy === 'atomic-followup-v1' && o.report.submissionRevision
+            ? o.report.submissionRevision : (o.reportReceipts?.length ?? 0) + 1;
           this.wake(parent,'子委托 ' + o.id + ' 的第 ' + reportRevision + ' 版报告已送达。受验版本：' +
             o.version + '。结论：' + o.report.outcome + '。' + o.report.summary +
+            ((o.report.content||o.report.findings) ? '\n请在 obligation_list.receipts 中读取本版报告全文、修改项与证据。' : '') +
             '。请用 obligation_review_report 登记接受、补充或返工，并给出依据。');
           parent.state = 'open'; parent.reminderCount = 0; delete parent.reason;
-          (o.reportReceipts ??= []).push({reportRevision, report:o.report, submittedAt:o.report.submittedAt ?? now(), deliveredAt:now(), returnSourceId:parent.currentSourceId});
+          const returnSource = this.store.artifacts.get<SourceWork>('cc_sources',parent.currentSourceId);
+          const returnDelivery = this.store.db.prepare('SELECT id FROM cc_deliveries WHERE source_id=? AND member_id=?').get(returnSource.id,parent.owner.memberId)!;
+          (o.reportReceipts ??= []).push({reportRevision, report:o.report, submittedAt:o.report.submittedAt ?? now(), deliveredAt:now(), returnSourceId:parent.currentSourceId,
+            ...(o.followupPolicy === 'atomic-followup-v1' && {returnDeliveryId:String(returnDelivery.id),returnSourceRevision:returnSource.revision,returnSourceDigest:this.store.sourceDigest(returnSource)})});
           o.state = 'awaiting_acceptance'; this.save(o,'report_delivered');
           this.save(parent,'report_received',o.id);
           return;
@@ -932,6 +1625,7 @@ export class ObligationService {
     if (!linked.length || source.kind === 'user') return;
     try {
       for (const o of linked) {
+        this.assertAtomicWakeAuthority(o);
         if (ended(o) || o.currentSourceId !== source.id || !same(o.owner,this.endpoint(o.conversationId,o.owner.memberId))) return '责任或成员代次已变化。';
         if (o.parentId && this.row(o.conversationId,o.parentId).state !== 'delegated') return '上游不再等待这次交付。';
         if (o.state === 'blocked' && o.blockedReturnSourceId !== source.id) return '责任已阻塞，等待显式处理。';
@@ -945,9 +1639,11 @@ export class ObligationService {
     if (typeof input.condition==='string' && referencesCi(input.condition)) conflict('CI 条件仅接受平台核对的真实运行结果。');
     return this.applySignal(cid,id,input,false);
   }
-  private recordWaitWake(o: Obligation, eventKey: string) {
+  private recordWaitWake(o: Obligation, eventKey: string, kind: 'event' | 'timer' | 'timeout' = 'event') {
     const wait = o.wait!;
     wait.firedAt = new Date(this.clock()).toISOString();
+    if (wait.followupPolicy === 'atomic-followup-v1')
+      wait.resolution = {kind,at:wait.firedAt,sourceId:o.wakeSourceId!};
     this.store.db.prepare('INSERT INTO cc_obligation_wait_wakes(wait_id,obligation_id,source_id,event_key,value) VALUES(?,?,?,?,?)')
       .run(wait.id,o.id,o.wakeSourceId!,eventKey,JSON.stringify(wait));
   }
@@ -956,12 +1652,13 @@ export class ObligationService {
     this.room(cid);
     return this.port.tx(() => this.port.command('obligation-signal:' + cid + ':' + value(input.requestId,'请求编号',160),{id,input},() => {
       const o = this.owner(this.row(cid,id)); this.version(o,input.expectedRevision);
+      this.assertAtomicWakeAuthority(o);
       const summary = value(input.summary,'条件结果');
       if (o.wait?.kind === 'timer') conflict('定时等待只在约定时刻由平台唤醒。');
       if (o.wait?.returnTo && (!same(o.wait.returnTo,o.owner) || o.wait.ownerRevision !== o.ownerRevision)) conflict('等待的接回人已变更。');
       if (o.state !== 'waiting' || !o.wait || o.wait.id !== input.waitId || o.wait.condition !== input.condition || Date.parse(o.wait.deadline) <= this.clock()) conflict('这项等待已变化、过期或取消。');
-      o.wait.signal = {requestId:input.requestId,summary,receivedAt:now()}; o.state = 'open';
-      this.wake(o,(fromCi ? '平台已核对 CI 条件「' : '用户已明确确认条件「') + o.wait.condition + '」：' + summary);
+      o.wait.signal = {requestId:input.requestId,summary,receivedAt:now(),...(o.wait.plan && {origin:fromCi ? 'platform_ci' as const : 'user_observation' as const})}; o.state = 'open';
+      this.waitWake(o,(fromCi ? '平台已核对 CI 条件「' : o.wait.plan ? '用户补充了观察结果，待你核查条件「' : '用户已明确确认条件「') + o.wait.condition + '」：' + summary);
       if (o.wait.kind) this.recordWaitWake(o, input.requestId);
       return {obligation:this.save(o,'wait_signalled')};
     }).result);
@@ -1017,7 +1714,11 @@ export class ObligationService {
   operatorList(cid: string): OperatorObligation[] {
     const room = this.store.workbench.conversation(cid);
     return this.raw(cid).map(o => {
-      if (o.parentId || o.state !== 'blocked' || room.archivedAt || room.deletedAt || room.importedFor) return o;
+      if(o.parentId){
+        const reportDraft=this.store.responsibilityActions.reportDraft(o);
+        return reportDraft?{...o,reportDraft}:o;
+      }
+      if (o.state !== 'blocked' || room.archivedAt || room.deletedAt || room.importedFor) return o;
       const recovery: NonNullable<OperatorObligation['recovery']> = {handoffTargets:[]};
       try { this.requireRetry(o); } catch (e) {
         if (!(e instanceof AppError)) throw e;
@@ -1115,6 +1816,7 @@ export class ObligationService {
         const initial = JSON.parse(row.value) as Obligation;
         const o = this.row(initial.conversationId,initial.id);
         if (ended(o)) continue;
+        this.checkPendingActions(o);
         try {
           this.owner(o);
           if (!same(o.owner,this.endpoint(o.conversationId,o.owner.memberId))) conflict('原责任成员已离开或代次已变化。');
@@ -1133,8 +1835,8 @@ export class ObligationService {
           if (o.state === 'waiting' && o.wait?.returnTo && (!same(o.owner,o.wait.returnTo) || o.ownerRevision !== o.wait.ownerRevision)) conflict('原等待的接回人已变化，需要重新约定。');
           if (o.state === 'waiting' && o.wait && referencesCi(o.wait.condition) && !o.wait.condition.startsWith('ci:')) conflict('原 CI 等待条件混有说明，请负责人重新选择准确的运行记录。');
           if (o.state === 'waiting' && o.wait?.kind === 'timer' && Date.parse(o.wait.deadline) <= this.clock()) {
-            this.wake(o, '已到约定时间 ' + o.wait.deadline + '。请按约定处理「' + o.wait.condition + '」。');
-            this.recordWaitWake(o,'timer:' + o.wait.id);
+            this.waitWake(o, '已到约定时间 ' + o.wait.deadline + '。请按约定处理「' + o.wait.condition + '」。');
+            this.recordWaitWake(o,'timer:' + o.wait.id,'timer');
             o.state = 'open';
             this.save(o,'timer_elapsed');
             continue;
@@ -1149,7 +1851,7 @@ export class ObligationService {
             continue;
           }
           if(o.state==='waiting' && o.wait?.condition==='package:'+o.id && Date.parse(o.wait.deadline)>this.clock() && this.store.versionPackages.readyToReview(o)) {
-            this.wake(o,'约定的资料包已收齐当前版本，请用 package_list 核对并验收。');
+            this.waitWake(o,'约定的资料包已收齐当前版本，请用 package_list 核对并验收。');
             this.recordWaitWake(o,'package:'+o.wait.id);o.state='open';this.save(o,'package_ready');continue;
           }
           if (o.state === 'waiting' && o.wait && Date.parse(o.wait.deadline) > this.clock() && o.wait.condition.startsWith('ci:')) {
@@ -1157,7 +1859,14 @@ export class ObligationService {
             if (observation) this.applySignal(o.conversationId,o.id,{...observation,condition:o.wait.condition,expectedRevision:o.revision,waitId:o.wait.id},true);
             continue;
           }
-          if (o.state === 'waiting' && o.wait && Date.parse(o.wait.deadline) <= this.clock()) conflict('等待已到期，请核对结果。');
+          if (o.state === 'waiting' && o.wait && Date.parse(o.wait.deadline) <= this.clock()) {
+            if (o.wait.followupPolicy !== 'atomic-followup-v1') conflict('等待已到期，请核对结果。');
+            this.waitWake(o,'等待条件「' + o.wait.condition + '」已于 ' + o.wait.deadline +
+              ' 到期，平台尚未观察到该条件的有效结果。这是等待超时，不代表条件成功或业务测试失败。请核对现有结果并向用户说明，或在原责任上决定下一步。');
+            this.recordWaitWake(o,'timeout:' + o.wait.id,'timeout');
+            o.state = 'open'; this.save(o,'wait_timed_out');
+            continue;
+          }
           if (o.state === 'delegated') {
             const child = this.latestChild(o);
             if (!child) conflict('子委托记录缺失，需由负责人核对后继续。');
@@ -1165,6 +1874,7 @@ export class ObligationService {
             continue;
           }
           if (!['open','delivery_pending'].includes(o.state)) continue;
+          this.restoreReportReturn(o);
           const source = this.store.artifacts.get<SourceWork>('cc_sources',o.currentSourceId);
           const delivery = (this.store.db.prepare('SELECT value FROM cc_deliveries WHERE source_id=? AND member_id=?').get(source.id,o.owner.memberId) as {value:string}|undefined);
           const d: Delivery|undefined = delivery && JSON.parse(delivery.value);

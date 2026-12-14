@@ -1,5 +1,6 @@
 import { useComposerMention } from './useComposerMention';
-import { ReplyProcess } from './ReplyProcess';
+import { CollaborationRequest, ReplyProcess } from './ReplyProcess';
+import { isRunning as active, progressScope, replyProgress, type ReplyProgress } from './reply-progress';
 import { memberRuntimeDescription } from './member-runtime-description';
 import { ComposerDirectory } from './ComposerDirectory';
 import type { DirectoryChoice } from './ProjectFolder';
@@ -8,11 +9,18 @@ import { ProjectPreviewPanel } from './ProjectPreviewPanel';
 import { MAX_ROOM_MEMBERS } from '../shared/room-limits';
 import { carrierNames, supportsAccount } from '../shared/collaboration';
 import { isNpmDownload } from './ProjectNpmActivity';
-import { ObligationReceipt } from './ObligationReceipt';
+import { ObligationReceipt,ResponsibilityActionList } from './ObligationReceipt';
+import { ObligationDraftStore } from './obligation-drafts';
+import {ObligationSupplementDrafts,supplementContent,composerRoutingContent,type ObligationSupplementTarget,type ObligationComposerDraft} from './obligation-supplement';
+import {canRestoreObligationFocus} from './obligation-focus';
+import {ResponsibilityGuard,GuardPendingReceipt} from './ResponsibilityGuard';
+import {freezeComposerMessage,sameComposerMessage,isSentDraft,clearSavedSentDraft,guardUnavailableReason,readGuardReceipt,readPersistedGuardReceipt,type FrozenComposerMessage,type ComposerSnapshot} from './composer-send';
 import { ProjectGuidanceReceipt } from './ProjectGuidanceReceipt';
 import { RuntimeIdentity } from './RuntimeIdentity';
 import { ReplyRecordButton, ReplyExecutionRecord } from './ReplyExecutionRecord';
 import { NativeProjectActivity } from './NativeProjectActivity';
+import { ProjectGatewaySummary } from './ProjectGatewaySummary';
+import { executionInputEvidenceLabel } from './execution-input-evidence';
 import { attachmentAccept, DraftFile, imageType, readBase64, SentImage, validateFile, type DraftAttachment } from './ChatAttachments';
 import { HistoryImportDialog } from './HistoryImportDialog';
 import { ConversationList } from './ConversationList';
@@ -26,7 +34,7 @@ import { KnowledgeIcon } from './KnowledgeUI';
 import { WorkbenchPanel, DefaultConfiguration, type WorkbenchCommand } from './WorkbenchPanel';
 import { CooperationPanel } from './CooperationPanel';
 import { ArtifactPanel } from './ArtifactPanel';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type Dispatch, type SetStateAction } from 'react';
 import type {
   Carrier, CollaborationAccount, CollaborationBootstrap, CollaborationInvocation,
   Conversation, ConversationDetail, ConversationAttachment, Delivery, HoldRecheck, InputManifest, Member, RecoveryCheck, RecoveryRequest, RoutingDecision, SendMessage,
@@ -36,12 +44,11 @@ import { TaskPanel } from './TaskPanel';
 
 const API = '/api';
 const statusNames: Record<string, string> = {
-  prepared: '准备输入', running: '执行中', succeeded: '已交付', finished_after_decline: '本轮已结束', failed: '执行失败',
+  prepared: '准备输入', running: '执行中', succeeded: '执行完成', finished_after_decline: '本轮已结束', failed: '执行失败',
   interrupted: '执行中断', cancel_requested: '等待停止确认', cancelled: '已取消',
   pending: '等待投递', consumed: '已交给执行', held: '暂缓投递', withdrawn: '已撤回',
 };
 const evidenceNames: Record<string, string> = {
-  prepared: '准备输入', exposed: '输入已暴露', accepted: '承载接受输入', not_accepted: '承载明确未接受',
   session: '原生会话证据', session_replaced: '原生会话重建', usage: '承载报告用量', text: '输出片段', tool: '工具调用', process_exit: '退出证据', transport_settled: '请求传输终结', diagnostic: '运行诊断',
 };
 const routingNames: Record<string, string> = {
@@ -58,7 +65,6 @@ const recoveryNames: Record<RecoveryCheck['resolution'], string> = {
 };
 const date = (value: string) => new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(value));
 const short = (id: string) => id.slice(0, 8);
-const active = (run: CollaborationInvocation) => ['prepared', 'running', 'cancel_requested'].includes(run.status);
 const uncertain = (run: CollaborationInvocation) => run.recoveryState === 'pending' || (run.dispatchStarted && run.teardown === 'unknown' && !['prepared', 'running'].includes(run.status));
 class CommandError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string) { super(message); }
@@ -249,7 +255,7 @@ function ExecutionPanel({ detail, members, command, refresh, cancelling, operati
   const uncertainRuns = detail?.invocations.filter(uncertain) ?? [];
   const name = (id: string) => members.find(m => m.id === id)?.name ?? id;
   const recovery = (run: CollaborationInvocation) => detail?.recoveryChecks?.filter(check => check.invocationId === run.id).at(-1);
-  const reconcileButton = (run: CollaborationInvocation) => <button type="button" className="cc-text-button cc-reconcile-button" data-invocation-id={run.id} onClick={() => onReconcile(run)} disabled={!!operating}><Icon name="refresh" size={12} />{operating === run.id ? '正在核查…' : '核查原执行'}</button>;
+  const reconcileButton = (run: CollaborationInvocation) => <button type="button" className="cc-text-button cc-reconcile-button" data-invocation-id={run.id} onClick={() => { if (!operating) onReconcile(run); }} aria-disabled={!!operating}><Icon name="refresh" size={12} />{operating === run.id ? '正在核查…' : '核查原执行'}</button>;
   return <div ref={executionRoot}>
     <section className="cc-monitor-section"><div className="cc-section-title"><h3>当前执行</h3><span>{running.length}</span></div>
       {running.length ? running.map(run => <div className="cc-run-card" key={run.id}><div><strong>{name(run.memberId)}</strong><Status status={runDisplayStatus(run, detail)} /></div><p>{run.blockedReason || (run.acceptance === 'accepted' ? '运行时已确认接受输入' : '输入已分配，等待运行时证据')}</p><button className="cc-text-button" onClick={() => onCancel(run.id)} disabled={cancelling === run.id || run.status === 'cancel_requested'}><Icon name="stop" size={12} />{run.status === 'cancel_requested' ? '已请求停止' : '停止本次执行'}</button></div>) : <p className="cc-panel-empty">当前没有正在执行的成员。</p>}
@@ -289,6 +295,7 @@ function ExecutionPanel({ detail, members, command, refresh, cancelling, operati
         return <details className="cc-execution" key={run.id} data-invocation-id={run.id}><summary><div><strong>{name(run.memberId)}</strong><small>{date(run.createdAt)} · {batch?.mode === 'parallel' ? '多人并行' : '单成员执行'}</small></div><Status status={runDisplayStatus(run, detail)} warning={uncertain(run)} /></summary><div className="cc-execution-body">
           {(run.error || run.blockedReason) && <p className="cc-execution-error">{run.blockedReason || run.error}</p>}
           <RuntimeIdentity detail={detail} run={run} />
+          <ProjectGatewaySummary run={run} evidence={evidence} />
           <NativeProjectActivity command={command} refresh={refresh} detail={detail} run={run} />
           <dl><dt>执行身份</dt><dd>{run.id}</dd><dt>输入接受</dt><dd>{run.acceptance === 'accepted' ? '已确认接受' : run.acceptance === 'not_accepted' ? '明确未接受' : '未知'}</dd><dt>退出状态</dt><dd>{run.teardown === 'confirmed' ? '已确认' : '尚未确认'}</dd><dt>会话连续性</dt><dd>{run.continuity === 'resumed' ? '已恢复原生会话' : run.continuity === 'fresh' ? '新建原生会话' : '尚未确认'}</dd>
             {run.nativeSessionId && <><dt>原生会话</dt><dd>{run.nativeSessionId}</dd></>}{run.nativeTurnId && <><dt>原生轮次</dt><dd>{run.nativeTurnId}</dd></>}
@@ -304,7 +311,7 @@ function ExecutionPanel({ detail, members, command, refresh, cancelling, operati
           <h4>本轮材料</h4><InputAudit invocationId={run.id} manifest={manifest} />
           {(check || notices[run.id]) && <div className="cc-recovery-result"><h4>最近核查</h4><p className="cc-operation-note" role="status">{notices[run.id] || `${recoveryNames[check!.resolution]}：${check!.reason}`}</p>{check && <small>{date(check.createdAt)} · {check.observation.state === 'unsupported' ? '承载暂不支持此项核查' : check.observation.state === 'unknown' ? '证据仍不充分' : '基于原执行观察'}</small>}</div>}
           {uncertain(run) && reconcileButton(run)}
-          <h4>真实运行证据 · {evidence.length}</h4>{evidence.length ? evidence.map(e => <details className="cc-evidence" key={e.id}><summary>{evidenceNames[e.kind] ?? e.kind}<time>{date(e.createdAt)}</time></summary><pre>{JSON.stringify(e.detail, null, 2)}</pre></details>) : <p className="cc-note">尚无承载回执。执行记录本身不代表模型已经接受输入。</p>}
+          <h4>真实运行证据 · {evidence.length}</h4>{evidence.length ? evidence.map(e => <details className="cc-evidence" key={e.id}><summary>{executionInputEvidenceLabel(e,run) ?? evidenceNames[e.kind] ?? e.kind}<time>{date(e.createdAt)}</time></summary><pre>{JSON.stringify(e.detail, null, 2)}</pre></details>) : <p className="cc-note">尚无承载回执。执行记录本身不代表模型已经接受输入。</p>}
         </div></details>;
       }) : <p className="cc-panel-empty">每次执行的输入、状态和运行证据都会保留。</p>}
     </section>
@@ -369,13 +376,25 @@ export default function CollaborationApp() {
   const [selected, setSelected] = useState<string>();
   const [importing,setImporting]=useState(false);
   const importTrigger=useRef<HTMLButtonElement>(null);
-  type ComposerDraft = { draft: string; attachments: DraftAttachment[]; privateTo: string[]; replyTo?: string };
+  type ComposerDraft = ObligationComposerDraft;
   const savedDrafts = useRef(new Map<string | undefined, ComposerDraft>());
+  const supplementDrafts=useRef(new ObligationSupplementDrafts());
+  const [supplement,setSupplement]=useState<ObligationSupplementTarget>();
+  const supplementOrigins=useRef(new Map<string,HTMLButtonElement>());
+  const obligationDrafts = useRef(new ObligationDraftStore());
   function dismissImport(){setImporting(false);requestAnimationFrame(()=>importTrigger.current?.focus({preventScroll:true}));}
-  const [draft, setDraft] = useState('');
-  const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
-  const [replyTo, setReplyTo] = useState<string>();
-  const [privateTo, setPrivateTo] = useState<string[]>([]), [showDeleted, setShowDeleted] = useState(false);
+  const draftId=useRef<string>(crypto.randomUUID());
+  const [draft, setDraftValue] = useState('');
+  const [attachments, setAttachmentsValue] = useState<DraftAttachment[]>([]);
+  const [replyTo, setReplyToValue] = useState<string>();
+  const [privateTo, setPrivateToValue] = useState<string[]>([]), [showDeleted, setShowDeleted] = useState(false);
+  const [responsibilityGuard,setResponsibilityGuardValue]=useState(false);
+  // Every edit has its own identity, even if a user later types the same text again.
+  const setDraft=useCallback<Dispatch<SetStateAction<string>>>(value=>{draftId.current=crypto.randomUUID();setDraftValue(value);},[]);
+  const setAttachments=useCallback<Dispatch<SetStateAction<DraftAttachment[]>>>(value=>{draftId.current=crypto.randomUUID();setAttachmentsValue(value);},[]);
+  const setReplyTo=useCallback<Dispatch<SetStateAction<string|undefined>>>(value=>{draftId.current=crypto.randomUUID();setReplyToValue(value);},[]);
+  const setPrivateTo=useCallback<Dispatch<SetStateAction<string[]>>>(value=>{draftId.current=crypto.randomUUID();setPrivateToValue(value);},[]);
+  const setResponsibilityGuard=useCallback((value:boolean)=>{draftId.current=crypto.randomUUID();setResponsibilityGuardValue(value);},[]);
   const [showArchived, setShowArchived] = useState(false);
   const [error, setError] = useState('');
   const [online, setOnline] = useState(false);
@@ -445,7 +464,11 @@ export default function CollaborationApp() {
   const textarea = useRef<HTMLTextAreaElement>(null);
   const log = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
-  type PendingMessage = { content: string; requestId: string; createId: string; attachmentIds: string[]; replyTo?: string; privateTo: string[] };
+  type PendingMessage = FrozenComposerMessage;
+  type SendNotice={kind:'unconfirmed'|'refresh_failed'|'send_failed';draftId:string;pending:PendingMessage;response:unknown;message:string};
+  const [sendNotices,setSendNotices]=useState<Record<string,SendNotice>>({});
+  const [confirmingSend,setConfirmingSend]=useState<string>();
+  const sendNoticesRef=useRef(sendNotices);sendNoticesRef.current=sendNotices;
   const pendingMessages = useRef(new Map<string | undefined, PendingMessage>());
   const pendingOperations = useRef(new Map<string, RecoveryRequest | { requestId: string; expectedDeliveryRevision: number; expectedSourceRevision: number }>());
 
@@ -454,17 +477,66 @@ export default function CollaborationApp() {
     const value = await read<ConversationDetail>(`${API}/conversations/${encodeURIComponent(id)}`);
     if (mounted.current && selectedRef.current === id && version === requestVersion.current) setDetail(value);
   }, []);
-  const currentDraft = useRef<ComposerDraft>({ draft, attachments, privateTo, replyTo });
-  currentDraft.current = { draft, attachments, privateTo, replyTo };
+  const currentDraft = useRef<ComposerDraft>({ draftId:draftId.current,draft, attachments, privateTo, replyTo,responsibilityGuard });
+  currentDraft.current = { draftId:draftId.current,draft, attachments, privateTo, replyTo,responsibilityGuard,supplement };
+  function captureComposer():ComposerDraft {
+    const input=textarea.current;
+    return {...currentDraft.current,...(input&&{selection:{start:input.selectionStart,end:input.selectionEnd,direction:input.selectionDirection}})};
+  }
+  function applyComposer(next:ComposerDraft,room:string,focus=false) {
+    draftId.current=next.draftId;currentDraft.current=next;
+    setDraftValue(next.draft);setAttachmentsValue(next.attachments);setPrivateToValue(next.privateTo);setReplyToValue(next.replyTo);
+    setResponsibilityGuardValue(next.responsibilityGuard);setSupplement(next.supplement);
+    requestAnimationFrame(()=>{
+      if(selectedRef.current!==room || draftId.current!==next.draftId)return;
+      const input=textarea.current;if(!input)return;
+      if(focus)input.focus({preventScroll:true});
+      if(next.selection)input.setSelectionRange(next.selection.start,next.selection.end,next.selection.direction);
+    });
+  }
+  function beginSupplement(target:ObligationSupplementTarget,origin:HTMLButtonElement) {
+    if(busyComposer.current || selectedRef.current!==target.conversationId)return;
+    supplementOrigins.current.set(JSON.stringify([target.conversationId,target.rootId]),origin);
+    const next=supplementDrafts.current.begin(target.conversationId,captureComposer(),target,()=>crypto.randomUUID());
+    applyComposer(next,target.conversationId,true);
+  }
+  function cancelSupplement() {
+    const room=selectedRef.current,current=captureComposer();
+    if(!room || !current.supplement || busyComposer.current)return;
+    const target=current.supplement,origin=supplementOrigins.current.get(JSON.stringify([room,target.rootId]));
+    applyComposer(supplementDrafts.current.cancel(room,current),room);
+    requestAnimationFrame(()=>{if(selectedRef.current===room){
+      if(origin?.isConnected)origin.focus({preventScroll:true});
+      else document.querySelector<HTMLElement>(`[data-obligation-id="${CSS.escape(target.rootId)}"] > details > summary`)?.focus({preventScroll:true});
+    }});
+  }
+  function quoteMessage(message:ConversationDetail['messages'][number]) {
+    const room=selectedRef.current;
+    if(room && currentDraft.current.supplement && !busyComposer.current) {
+      const normal=supplementDrafts.current.cancel(room,captureComposer());
+      applyComposer({...normal,draftId:crypto.randomUUID(),replyTo:message.id,
+        ...(message.visibility?.kind==='private'&&!message.visibility.revealedAt?{privateTo:message.visibility.memberIds}:{})},room,true);
+      return;
+    }
+    setReplyTo(message.id);
+    if(message.visibility?.kind==='private'&&!message.visibility.revealedAt)setPrivateTo(message.visibility.memberIds);
+    textarea.current?.focus();
+  }
   const choose = useCallback((id?: string) => {
-    const previous = currentDraft.current;
-    if (previous.draft || previous.attachments.length || previous.replyTo || previous.privateTo.length) savedDrafts.current.set(selectedRef.current, previous);
+    const previous = {...currentDraft.current,...(textarea.current&&{selection:{start:textarea.current.selectionStart,end:textarea.current.selectionEnd,direction:textarea.current.selectionDirection}})};
+    if (previous.draft || previous.attachments.length || previous.replyTo || previous.privateTo.length || previous.responsibilityGuard || previous.supplement) savedDrafts.current.set(selectedRef.current, previous);
     else savedDrafts.current.delete(selectedRef.current);
     selectedRef.current = id; selectionMade.current = true; requestVersion.current++;
-    setFolderDialog(undefined); setFolderApplying(false); setWorkspaceOpen(false); setConversationSettings(false); setLibrary(false); setLibraryTarget(undefined); setSelected(id); setDetail(undefined); setDraft(''); setPrivateTo([]); setAttachments([]); setReplyTo(undefined); setSidebar(false); setError(''); setOperationResult('');
+    setFolderDialog(undefined); setFolderApplying(false); setWorkspaceOpen(false); setConversationSettings(false); setLibrary(false); setLibraryTarget(undefined); setSelected(id); setDetail(undefined); setSidebar(false); setError(''); setOperationResult('');
     atBottom.current = true;
     const saved = savedDrafts.current.get(id);
-    if (saved) { setDraft(saved.draft); setAttachments(saved.attachments); setPrivateTo(saved.privateTo); setReplyTo(saved.replyTo); savedDrafts.current.delete(id); }
+    const next=saved??{draftId:crypto.randomUUID(),draft:'',attachments:[],privateTo:[],responsibilityGuard:false};
+    draftId.current=next.draftId;currentDraft.current=next;
+    setDraftValue(next.draft);setAttachmentsValue(next.attachments);setPrivateToValue(next.privateTo);setReplyToValue(next.replyTo);setResponsibilityGuardValue(next.responsibilityGuard);
+    setSupplement(next.supplement);
+    requestAnimationFrame(()=>{if(selectedRef.current===id && draftId.current===next.draftId && next.selection)
+      textarea.current?.setSelectionRange(next.selection.start,next.selection.end,next.selection.direction);});
+    if(saved)savedDrafts.current.delete(id);
     if (id) void loadDetail(id).catch(e => setError(e.message));
   }, [loadDetail]);
   const refresh = useCallback(async () => {
@@ -503,7 +575,7 @@ export default function CollaborationApp() {
   }, [refresh]);
   useEffect(() => { if (atBottom.current && log.current) log.current.scrollTop = log.current.scrollHeight; }, [detail]);
   useEffect(() => {
-    const content = draft.trim();
+    const content = composerRoutingContent(currentDraft.current);
     if (!selected || !content || !data?.csrfToken || sending || privateTo.length) { setRoutePreview(undefined); return; }
     const controller = new AbortController();
     const timer = setTimeout(() => {
@@ -519,7 +591,7 @@ export default function CollaborationApp() {
       });
     }, 250);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [draft, selected, data?.csrfToken, data?.eventCursor, detail?.conversation.revision, sending, privateTo]);
+  }, [draft, supplement, selected, data?.csrfToken, data?.eventCursor, detail?.conversation.revision, sending, privateTo]);
   async function command<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
     const response = await fetch(path, { signal, method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf.current }, body: JSON.stringify(body) });
     const result = await response.json();
@@ -558,46 +630,127 @@ export default function CollaborationApp() {
     }
     finally { busyComposer.current = false; if (mounted.current) setSending(false); }
   }
-  async function send() {
-    const content = draft.trim(); if ((!content && !attachments.length) || busyComposer.current || !data || detail?.conversation.archivedAt || detail?.conversation.deletedAt) return;
-    busyComposer.current = true;
-    setSending(true); setError('');
-    let id = selectedRef.current;
-    const attachmentKeys = attachments.map(a => a.id);
-    let pending = pendingMessages.current.get(id);
-    if (!pending || pending.content !== content || pending.replyTo !== replyTo ||
-        JSON.stringify(pending.attachmentIds) !== JSON.stringify(attachmentKeys) ||
-        JSON.stringify(pending.privateTo) !== JSON.stringify(privateTo)) {
-      pending = { content, requestId: crypto.randomUUID(), createId: crypto.randomUUID(), attachmentIds: attachmentKeys, replyTo, privateTo };
-      pendingMessages.current.set(id, pending);
+  function clearSentDraft(room:string,sentDraftId:string) {
+    const visible=selectedRef.current===room && draftId.current===sentDraftId;
+    const sent=visible ? captureComposer() : savedDrafts.current.get(room);
+    const restored=sent && supplementDrafts.current.complete(room,sentDraftId,sent);
+    if(restored) {
+      if(visible)applyComposer(restored,room);
+      else savedDrafts.current.set(room,restored);
+      return;
     }
+    clearSavedSentDraft(savedDrafts.current,room,sentDraftId);
+    if(selectedRef.current===room&&draftId.current===sentDraftId) {
+      draftId.current=crypto.randomUUID();
+      setDraftValue('');setAttachmentsValue([]);setReplyToValue(undefined);setResponsibilityGuardValue(false);
+      currentDraft.current={...currentDraft.current,draftId:draftId.current,draft:'',attachments:[],replyTo:undefined,responsibilityGuard:false};
+      atBottom.current=true;
+    }
+  }
+  function clearSendNotice(room:string,requestId:string) {
+    setSendNotices(old=>{if(old[room]?.pending.requestId!==requestId)return old;const next={...old};delete next[room];return next;});
+  }
+  async function confirmSend(room:string,notice:SendNotice) {
+    if(confirmingSend)return;
+    const origin=document.activeElement;setConfirmingSend(room);
     try {
-      if (privateTo.some(target => !availableMembers.some(member => member.id===target)))
-        throw new Error('私聊收件成员已变化，请先核对收件人。');
-      if (!id) {
-        if (!newRoster.memberIds.length) throw new Error('请先在「成员与运行时」启用一名成员。');
-        const result = await command<{ conversation: Conversation }>(`${API}/conversations`, { title: pending.privateTo.length ? '协作会话' : content.slice(0, 60) || '附件协作', ...newRoster, requestId: pending.createId });
-        id = result.conversation.id;
-        pendingMessages.current.delete(undefined); pendingMessages.current.set(id, pending);
+      const roomDetail=await read<ConversationDetail>(`${API}/conversations/${encodeURIComponent(room)}`);
+      if(notice.kind==='unconfirmed') {
+        if(!readPersistedGuardReceipt(roomDetail,notice.response,room,notice.pending.content))
+          throw new Error('消息已收到，但服务仍未确认责任保障。原草稿已保留，请查看原消息；不会再次发送这条请求。');
+        clearSentDraft(room,notice.draftId);
+        setSendNotices(old=>old[room]?.pending.requestId===notice.pending.requestId?{...old,[room]:{...old[room]!,kind:'refresh_failed',message:'责任保障已确认，正在刷新页面。'}}:old);
+      }
+      await refresh();
+      clearSendNotice(room,notice.pending.requestId);
+    } catch(cause) {
+      setSendNotices(old=>old[room]?.pending.requestId===notice.pending.requestId?{...old,[room]:{...old[room]!,message:(cause as Error).message}}:old);
+    } finally {
+      setConfirmingSend(undefined);
+      requestAnimationFrame(()=>{
+        if(selectedRef.current===room&&canRestoreObligationFocus(origin,document.activeElement,document.body,true)) {
+          const button=document.querySelector<HTMLButtonElement>('[data-guard-send-refresh]');
+          (button??textarea.current)?.focus({preventScroll:true});
+        }
+      });
+    }
+  }
+  async function send() {
+    const content=draft.trim();
+    if((!content&&!attachments.length)||busyComposer.current||!data||detail?.conversation.archivedAt||detail?.conversation.deletedAt)return;
+    const current=captureComposer();
+    if(current.supplement) {
+      const target=current.supplement,root=detail?.obligations?.find(row=>row.id===target.rootId);
+      if(detail?.conversation.id!==target.conversationId || !root || ['delivered','cancelled'].includes(root.state) ||
+         root.owner.memberId!==target.owner.memberId || root.owner.instanceId!==target.owner.instanceId || root.owner.generation!==target.owner.generation ||
+         !availableMembers.some(member=>member.id===target.owner.memberId && member.name===target.ownerName)) {
+        setError('这项协作的状态或负责人已变化。补充草稿已保留，请取消补充并查看最新进度。');return;
+      }
+      if(privateTo.length && !privateTo.includes(target.owner.memberId)) {
+        setError('补充信息的可见成员不包含负责人。请调整可见范围，或取消补充返回原草稿。');return;
+      }
+    }
+    const snapshot:ComposerSnapshot={draftId:draftId.current,draft:supplementContent(current),attachmentIds:attachments.map(row=>row.id),
+      privateTo:[...privateTo],replyTo:current.supplement?.replyTo ?? replyTo,responsibilityGuard};
+    const frozenAttachments=[...attachments],origin=document.activeElement;
+    let id=selectedRef.current;
+    const priorNotice=id?sendNoticesRef.current[id]:undefined;
+    if(priorNotice?.kind==='unconfirmed'&&sameComposerMessage(priorNotice.pending,snapshot))return;
+    busyComposer.current=true;setSending(true);setError('');
+    const noticeKey=id??'__new__';
+    setSendNotices(old=>{if(old[noticeKey]?.kind!=='send_failed')return old;const next={...old};delete next[noticeKey];return next;});
+    let pending=pendingMessages.current.get(id);
+    if(!pending||!sameComposerMessage(pending,snapshot)) {
+      pending=freezeComposerMessage(snapshot,crypto.randomUUID(),crypto.randomUUID());
+      pendingMessages.current.set(id,pending);
+    }
+    let response:unknown,received=false,clearedDraftId:string|undefined;
+    try {
+      if(pending.responsibilityGuard) {
+        const reason=guardUnavailableReason({supported:data.responsibilityGuard,imported:!!detail?.conversation.importedFor,privateTo:pending.privateTo,selected:id,mode:detail?.conversation.collaborationMode,loaded:detail?.conversation.id===id,content:pending.content});
+        if(reason)throw new Error(reason);
+      }
+      if(pending.privateTo.some(target=>!availableMembers.some(member=>member.id===target)))throw new Error('私聊收件成员已变化，请先核对收件人。');
+      if(!id) {
+        if(!newRoster.memberIds.length)throw new Error('请先在「成员与运行时」启用一名成员。');
+        const result=await command<{conversation:Conversation}>(`${API}/conversations`,{title:pending.privateTo.length?'协作会话':pending.content.slice(0,60)||'附件协作',...newRoster,requestId:pending.createId});
+        id=result.conversation.id;
+        if(pendingMessages.current.get(undefined)===pending)pendingMessages.current.delete(undefined);
+        pendingMessages.current.set(id,pending);
         const saved=savedDrafts.current.get(undefined);
-        if(saved) savedDrafts.current.set(id,saved);
-        savedDrafts.current.delete(undefined); setDraftRoster(undefined);
-        if(!selectedRef.current) {selectedRef.current=id;selectionMade.current=true;setSelected(id);setDetail(undefined);}
+        if(isSentDraft(saved,snapshot.draftId)){savedDrafts.current.set(id,saved!);savedDrafts.current.delete(undefined);}
+        if(selectedRef.current!==id&&!isSentDraft(savedDrafts.current.get(id),snapshot.draftId))savedDrafts.current.set(id,{...snapshot,attachments:frozenAttachments});
+        if(!selectedRef.current&&draftId.current===snapshot.draftId){selectedRef.current=id;selectionMade.current=true;setSelected(id);setDetail(undefined);setDraftRoster(undefined);}
       }
-      const attachmentIds: string[] = [];
-      for (const attachment of attachments) {
-        if ('file' in attachment) {
-          const uploaded = await uploadFile(id, attachment.file, attachment.id, attachment.mediaType);
-          attachmentIds.push(uploaded.id);
-        } else attachmentIds.push(attachment.id);
+      const attachmentIds:string[]=[];
+      for(const attachment of frozenAttachments) {
+        if('file' in attachment)attachmentIds.push((await uploadFile(id,attachment.file,attachment.id,attachment.mediaType)).id);
+        else attachmentIds.push(attachment.id);
       }
-      await command(`${API}/conversations/${encodeURIComponent(id)}/messages`, { content, requestId: pending.requestId, attachmentIds, replyTo: pending.replyTo, ...(pending.privateTo.length ? { privateTo: pending.privateTo } : {}) } satisfies SendMessage);
-      pendingMessages.current.delete(id); savedDrafts.current.delete(id);
-      if(selectedRef.current===id) {
-        setDraft(''); setAttachments([]); setReplyTo(undefined); atBottom.current=true;
+      response=await command(`${API}/conversations/${encodeURIComponent(id)}/messages`,{
+        content:pending.content,requestId:pending.requestId,attachmentIds,replyTo:pending.replyTo,
+        ...(pending.privateTo.length?{privateTo:pending.privateTo}:{}),
+        ...(pending.responsibilityGuard?{responsibilityGuard:true,deliveryMode:'next_turn' as const}:{})
+      } satisfies SendMessage);
+      received=true;
+      if(pendingMessages.current.get(id)===pending)pendingMessages.current.delete(id);
+      if(pending.responsibilityGuard&&!readGuardReceipt(response,id,pending.content)) {
+        setSendNotices(old=>({...old,[id!]:{kind:'unconfirmed',draftId:snapshot.draftId,pending:pending!,response,message:'消息已收到，但服务未确认责任保障。原草稿已保留，请刷新确认状态；不会自动按普通消息重发。'}}));
+        await refresh();return;
       }
-      await refresh(); if(selectedRef.current===id) textarea.current?.focus();
-    } catch (e) { setError((e as Error).message); } finally { busyComposer.current = false; setSending(false); }
+      clearSendNotice(id,pending.requestId);clearSentDraft(id,snapshot.draftId);
+      clearedDraftId=selectedRef.current===id?draftId.current:undefined;
+      await refresh();
+    } catch(cause) {
+      if(received&&id) {
+        setSendNotices(old=>old[id!]?.kind==='unconfirmed'?old:{...old,[id!]:{kind:'refresh_failed',draftId:snapshot.draftId,pending:pending!,response,message:'消息已发送，页面刷新失败。请刷新确认状态，无需重复发送。'}});
+      } else setSendNotices(old=>({...old,[id??'__new__']:{kind:'send_failed',draftId:snapshot.draftId,pending:pending!,response,message:(cause as Error).message}}));
+    } finally {
+      busyComposer.current=false;setSending(false);
+      requestAnimationFrame(()=>{
+        if(selectedRef.current===id&&(draftId.current===snapshot.draftId||draftId.current===clearedDraftId)&&canRestoreObligationFocus(origin,document.activeElement,document.body,true))textarea.current?.focus({preventScroll:true});
+      });
+    }
   }
   async function uploadFile(cid: string, file: File, requestId: string, mediaType: string) {
     const result = await command<{ result: ConversationAttachment }>(`/api/conversations/${encodeURIComponent(cid)}/attachments`, {
@@ -685,7 +838,10 @@ export default function CollaborationApp() {
   const picker = useComposerMention(textarea,draft,setDraft,availableMembers);
   useEffect(() => { picker.close(); }, [selected, sending, library]);
   const defaultMember = members.find(m => m.id === roster?.defaultMemberId) ?? availableMembers[0];
-  const currentPreview = routePreview && routePreview.conversationId === selected && routePreview.content === draft.trim() ? routePreview : undefined;
+  const guardReason=guardUnavailableReason({supported:data?.responsibilityGuard,imported:!!detail?.conversation.importedFor,privateTo,selected,mode:detail?.conversation.collaborationMode,loaded:detail?.conversation.id===selected,content:'本条任务'});
+  const sendNotice=sendNotices[selected??'__new__'];
+  const guardAwaitingConfirmation=sendNotice?.kind==='unconfirmed'&&sameComposerMessage(sendNotice.pending,{draftId:draftId.current,draft,attachmentIds:attachments.map(row=>row.id),privateTo,replyTo,responsibilityGuard});
+  const currentPreview = routePreview && routePreview.conversationId === selected && routePreview.content === composerRoutingContent(currentDraft.current) ? routePreview : undefined;
   const running = detail?.invocations.filter(active) ?? [];
   const waiting = detail?.deliveries.filter(d => d.status === 'pending' || d.status === 'held') ?? [];
   const pendingExports = new Set(detail?.projectExports?.filter(e=>['pending','ready'].includes(e.state) && Date.parse(e.expiresAt)>Date.now()).map(e=>e.invocationId));
@@ -701,29 +857,32 @@ export default function CollaborationApp() {
   const waitingForExport = running.some(run => pendingExports.has(run.id));
   const processChoices = useRef(new Map<string,boolean>());
   const byRun = useMemo(() => {
+    const progress = new Map<string, ReplyProgress>();
+    if (!detail || detail.conversation.id !== selected) return progress;
     const index = new Map<string, ConversationDetail['evidence']>();
-    for (const event of detail?.evidence ?? []) {
+    for (const event of detail.evidence) {
       const rows = index.get(event.invocationId);
       if (rows) rows.push(event); else index.set(event.invocationId,[event]);
     }
-    return index;
-  }, [detail?.evidence]);
+    for (const run of detail.invocations) {
+      const scope = progressScope(detail,run);
+      if (scope) progress.set(run.id,replyProgress(run,index.get(run.id) ?? [],scope));
+    }
+    return progress;
+  }, [detail, selected]);
   function processFor(run?: CollaborationInvocation) {
-    if (!run) return null;
-    const contract = detail?.contracts?.find(c=>c.id===run.contractId);
-    if (contract?.roomRuleTurn || contract?.memberContext?.mode==='private' || contract?.memberContext?.publicStatement || contract?.memberContext?.factors.length) return null;
-    return <ReplyProcess run={run} events={byRun.get(run.id) ?? []} preference={processChoices.current.get(run.id)}
-      onChange={open=>processChoices.current.set(run.id,open)} />;
+    const progress = run && byRun.get(run.id);
+    return run && progress ? <ReplyProcess run={run} progress={progress} preference={processChoices.current.get(run.id)}
+      onChange={open=>processChoices.current.set(run.id,open)} /> : null;
   }
-  function pendingText(run?: CollaborationInvocation) {
-    if (!run || !active(run)) return '';
-    const contract = detail?.contracts?.find(c=>c.id===run.contractId);
-    if (!contract || contract.roomRuleTurn || contract.itemEvidenceField || contract.memberContext?.mode === 'private' ||
-      contract.memberContext?.publicStatement || contract.memberContext?.factors.length ||
-      detail?.obligations?.some(o=>o.delivery?.invocationId===run.id && o.delivery.publication==='exact')) return '';
-    return byRun.get(run.id)?.filter(e=>e.kind==='text' && typeof e.detail.text==='string').map(e=>e.detail.text).join('') ?? '';
-  }
-  const missingMessages = detail?.responses.filter(response => !detail.messages.some(m => m.responseId === response.id)) ?? [];
+  const runningLabel = running.map(run => {
+    const label = byRun.get(run.id)?.recent.label;
+    return (members.find(m => m.id===run.memberId)?.name ?? '成员')+' · '+(label ?? statusNames[run.status]);
+  }).join(' / ');
+  // An absent terminal message may have been deleted. Only live responses need a temporary bubble.
+  const missingMessages = detail?.responses.filter(response =>
+    response.conversationId===selected && running.some(run=>run.id===response.invocationId && run.responseId===response.id) &&
+    !detail.messages.some(m => m.responseId === response.id)) ?? [];
   const conversationTitle = detail?.conversation.title ?? (selected ? '正在读取会话…' : '新的协作');
   const filtered = data?.conversations.filter(c => c.title.toLowerCase().includes(query.toLowerCase()) && Boolean(c.deletedAt) === showDeleted && (showDeleted || Boolean(c.archivedAt) === showArchived)).sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || Number(!!b.favorite) - Number(!!a.favorite) || b.updatedAt.localeCompare(a.updatedAt)) ?? [];
   const unread = detail?.messages.filter(m => (m.sequence ?? 0) > (detail.readCursor?.sequence ?? 0)).length ?? 0;
@@ -755,7 +914,7 @@ export default function CollaborationApp() {
       }} />}
     {importing && <HistoryImportDialog initialPath={detail?.conversation.workspaceGrant?.path} command={command} close={dismissImport} open={id=>{setImporting(false);choose(id);void refresh();}}/>}
     {narrow && sidebar && <button className="cc-mobile-scrim" onClick={() => toggleNav(false)} aria-label="关闭会话列表" />}
-    <aside id="cc-sessions" hidden={!sidebarVisible} inert={!sidebarVisible} onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); toggleNav(false); } }} className={`cc-sidebar ${sidebar ? 'cc-open' : ''}`}><div className="cc-nav-head"><a className="cc-brand" href="/" aria-label="协作工坊首页"><span className="cc-brand-mark"><i /><i /><i /></span><span>HydraOcto</span></a><button ref={foldNav} className="cc-nav-control" aria-controls="cc-sessions" aria-expanded={sidebarVisible} aria-label="收起会话列表" onClick={() => toggleNav(false)}><i aria-hidden="true" />收起</button></div><button className="cc-new-button" onClick={() => choose()} disabled={sending}><Icon name="plus" size={17} />新的协作<span>＋</span></button><button ref={importTrigger} className="cc-import-entry" disabled={!data || sending} onClick={()=>setImporting(true)}>导入本机会话</button><button className={`cc-library-nav ${library ? 'selected' : ''}`} onClick={() => openLibrary()} aria-current={library ? 'page' : undefined}><KnowledgeIcon name="book" />记忆库<span>长期共识</span></button><div className="cc-sidebar-heading"><span>会话</span><span>{data?.conversations.length ?? 0}</span></div><label className="cc-search"><span className="cc-visually-hidden">搜索会话</span><input value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索会话…" /></label><div className="cc-list-filters"><button className="cc-archive-filter" aria-pressed={showArchived && !showDeleted} onClick={() => { setShowDeleted(false); setShowArchived(!showArchived); }}>{showArchived ? '返回进行中的会话' : '查看归档会话'}</button><button className="cc-archive-filter" aria-pressed={showDeleted} onClick={() => { setShowArchived(false); setShowDeleted(!showDeleted); }}>{showDeleted ? '返回会话列表' : '回收站'}</button></div><ConversationList rows={filtered} selected={library ? undefined : selected} disabled={sending} query={query} choose={choose} command={command} refresh={refresh} date={date} /><div className="cc-sidebar-bottom"><button onClick={() => setSettings(true)} disabled={!data}><Icon name="settings" />成员与运行时<Icon name="chevron" size={13} /></button><div className="cc-local-status"><span className={online ? 'connected' : ''} />{online ? '本地服务已连接' : data ? '快照同步中' : '正在连接本地服务'}<small>v{data?.version.split('-')[0] ?? '0.5.0'}</small></div></div></aside>
+    <aside id="cc-sessions" hidden={!sidebarVisible} inert={!sidebarVisible} onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); toggleNav(false); } }} className={`cc-sidebar ${sidebar ? 'cc-open' : ''}`}><div className="cc-nav-head"><a className="cc-brand" href="/" aria-label="协作工坊首页"><span className="cc-brand-mark"><i /><i /><i /></span><span>HydraOcto</span></a><button ref={foldNav} className="cc-nav-control" aria-controls="cc-sessions" aria-expanded={sidebarVisible} aria-label="收起会话列表" onClick={() => toggleNav(false)}><i aria-hidden="true" />收起</button></div><button className="cc-new-button" onClick={() => choose()}><Icon name="plus" size={17} />新的协作<span>＋</span></button><button ref={importTrigger} className="cc-import-entry" disabled={!data || sending} onClick={()=>setImporting(true)}>导入本机会话</button><button className={`cc-library-nav ${library ? 'selected' : ''}`} onClick={() => openLibrary()} aria-current={library ? 'page' : undefined}><KnowledgeIcon name="book" />记忆库<span>长期共识</span></button><div className="cc-sidebar-heading"><span>会话</span><span>{data?.conversations.length ?? 0}</span></div><label className="cc-search"><span className="cc-visually-hidden">搜索会话</span><input value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索会话…" /></label><div className="cc-list-filters"><button className="cc-archive-filter" aria-pressed={showArchived && !showDeleted} onClick={() => { setShowDeleted(false); setShowArchived(!showArchived); }}>{showArchived ? '返回进行中的会话' : '查看归档会话'}</button><button className="cc-archive-filter" aria-pressed={showDeleted} onClick={() => { setShowArchived(false); setShowDeleted(!showDeleted); }}>{showDeleted ? '返回会话列表' : '回收站'}</button></div><ConversationList rows={filtered} selected={library ? undefined : selected} disabled={false} query={query} choose={choose} command={command} refresh={refresh} date={date} /><div className="cc-sidebar-bottom"><button onClick={() => setSettings(true)} disabled={!data}><Icon name="settings" />成员与运行时<Icon name="chevron" size={13} /></button><div className="cc-local-status"><span className={online ? 'connected' : ''} />{online ? '本地服务已连接' : data ? '快照同步中' : '正在连接本地服务'}<small>v{data?.version.split('-')[0] ?? '0.5.0'}</small></div></div></aside>
     <main className="cc-main"><header className="cc-topbar">{!sidebarVisible && <button ref={restoreNav} className="cc-nav-control cc-mobile-menu" onClick={() => toggleNav(true)} aria-label="打开会话列表" aria-expanded={false} aria-controls="cc-sessions"><i aria-hidden="true" />会话列表</button>}<div className="cc-conversation-heading"><span>工作空间 <span>/</span> {!library && detail?.conversation.workspaceGrant?.mode === 'project-work' ? detail.conversation.workspaceGrant.path.split(/[\\/]/).filter(Boolean).at(-1) : '持续协作'}</span><div className="cc-conversation-title-row"><h1>{library ? '记忆库' : conversationTitle}</h1>{!library && unread > 0 && <span className="cc-conversation-unread">{unread} 条未读</span>}</div></div><div className={`cc-topbar-actions ${library ? 'cc-page-hidden' : ''}`}><span className="cc-topbar-members">{availableMembers.slice(0, 4).map(m => <span key={m.id} title={m.name}><Avatar member={m} small /></span>)}</span>{detail && <button className={`cc-workspace-toggle ${workspaceOpen ? 'selected' : ''}`} onClick={() => workspaceOpen ? closeWorkspace() : openWorkspace()} aria-label="工作台" aria-expanded={workspaceOpen} aria-controls="cc-workspace"><WorkspaceButtonIcon /><span>工作台</span>{workspaceAttention(detail).length > 0 && <b aria-label="待处理事项">{workspaceAttention(detail).length}</b>}</button>}</div></header>
       {error && <div className="cc-error-banner" role="alert"><span>{error}</span><button className="cc-icon-button" onClick={() => setError('')} aria-label="关闭提示"><Icon name="close" size={15} /></button></div>}
       {operationResult && <div className="cc-result-banner" role="status"><span>{operationResult}</span><button className="cc-icon-button" onClick={() => setOperationResult('')} aria-label="关闭操作结果"><Icon name="close" size={15} /></button></div>}
@@ -763,13 +922,15 @@ export default function CollaborationApp() {
         {!detail?.messages.length && !missingMessages.length && !detail?.projectIntents?.length ? <div className="cc-welcome"><div className="cc-welcome-symbol"><span>⌘</span><i /><span>✳</span></div><span className="cc-eyebrow">一个会话，持续推进</span><h2>把下一件事，<br />一起做好。</h2><p>说出你的目标，成员会在这里开展协作。<br />随时补充想法，或用 @ 邀请另一位成员。</p><div className="cc-welcome-members">{availableMembers.map(m => <button key={m.id} onClick={() => mention(m)} title={`在消息中提及 ${m.name}`}><Avatar member={m} small /><span>{m.name}<small>{carrierNames[m.carrier]}</small></span><Icon name="plus" size={12} /></button>)}</div><p className="cc-welcome-note">连接真实运行时 · 对话与执行记录保存在本机</p></div> : <div className="cc-message-list" aria-label="会话消息">{detail?.messages.map(message => {
           const member = members.find(m => m.id === message.memberId); const run = message.responseId ? detail.invocations.find(i => i.responseId === message.responseId) : undefined;
           const source = detail.sources.find(s => s.id === message.sourceId);
+          const prose = message.author==='member' && message.content ? <AgentMarkdown body={message.content} events={detail.evidence} invocationId={run?.id} raw={sourceMessage === message.id} /> : message.content;
           const guidance = message.author === 'user' && source?.projectWork
             ? detail.deliveries.find(d => d.sourceId === source.id && d.continuation?.projectGuidance) : undefined;
-          return <article className={`cc-message cc-message-${message.author}`} id={`message-${message.id}`} tabIndex={-1} key={message.id}><Avatar member={member} user={message.author === 'user'} /><div className="cc-message-content"><div className="cc-message-meta"><strong>{message.importedOrigin ? (message.author==='user'?'用户':'助手') : message.author === 'user' ? '你' : message.author === 'system' ? '协作记录' : member?.name ?? '成员'}</strong><time>{date(message.importedOrigin?.timestamp ?? message.createdAt)}</time>{message.importedOrigin && <span className="cc-message-tag">{message.importedOrigin.carrier==='claude-cli'?'Claude Code':'Codex'} 历史</span>}{source?.kind === 'a2a' && <span className="cc-message-tag">{source.projectRepair ? '退回修订' : source.projectReview?.retestOfRepairInvocationId ? '发起复验' : source.projectReview ? '发起项目评审' : '协作请求'}</span>}</div>{message.replyTo && <a className="cc-reply-reference" href={`#message-${message.replyTo}`}>引用：{detail.messages.find(m => m.id === message.replyTo)?.content.slice(0, 100) || '原消息附件'}</a>}{processFor(run)}<div className="cc-prose">{(message.author === 'member' && message.content ? <AgentMarkdown body={message.content} events={detail.evidence} invocationId={run?.id} raw={sourceMessage === message.id} /> : message.content) || (message.attachmentIds?.length ? '已发送附件' : run && pendingApproval?.invocationId === run.id ? '等待你确认以下操作。' : run && pendingExports.has(run.id) ? '等待你确认文件导出。' : run && active(run) ? '正在执行，等待输出…' : '暂无正文')}</div>{message.attachmentIds?.map(id => { const a = detail.attachments?.find(a => a.id === id); if (a?.mediaType.startsWith('image/')) return <SentImage key={id} attachment={a} />; return <button className="cc-attachment" key={id} onClick={() => { void read<{ content: string; attachment: ConversationAttachment }>(`/api/conversations/${detail.conversation.id}/attachments/${id}`).then(({ content, attachment }) => { const blob = new Blob([content], { type: 'text/plain;charset=utf-8' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = attachment.name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }).catch(e => setError(e.message)); }}>{a?.name ?? id} · {a?.bytes} B</button>; })}{run && <NativeProjectActivity showOperations={false} command={command} refresh={refresh} detail={detail} run={run} cancelling={cancelling === run.id} stop={cancel} />}{run && <ReplyRecordButton detail={detail} run={run} onOpen={() => setRecord({room:detail.conversation.id, runId:run.id, messageId:message.id})} />}{source?.taskRef && <button className="cc-reply-button" onClick={() => openObject({ kind: 'task', conversationId: detail.conversation.id, taskId: source.taskRef!.taskId }, { kind: 'message', messageId: message.id })}>打开相关任务</button>}{run && (detail.artifactVersions ?? []).filter(v => v.origin.actor.kind === 'agent' && v.origin.actor.invocationId === run.id).map(v => <button className="cc-reply-button" key={v.id} onClick={() => openObject({ kind: 'artifact', conversationId: detail.conversation.id, artifactId: v.artifactId, versionId: v.id }, { kind: 'message', messageId: message.id })}>{detail.artifacts?.find(a => a.id === v.artifactId)?.name ?? '产物'} · v{v.number}</button>)}<button className="cc-reply-button" disabled={sending || (!!detail.conversation.archivedAt || !!detail.conversation.deletedAt)} onClick={() => { setReplyTo(message.id); if (message.visibility?.kind === 'private' && !message.visibility.revealedAt) setPrivateTo(message.visibility.memberIds); textarea.current?.focus(); }}>引用回复</button><MessageActions raw={sourceMessage === message.id} toggleRaw={message.author === 'member' && message.content ? () => setSourceMessage(id => id === message.id ? undefined : message.id) : undefined} key={message.id} conversations={data?.conversations} message={message} detail={detail} members={members} command={command} refresh={refresh} choose={choose} />{message.author==='user' && source && detail.obligations?.filter(o=>!o.parentId && o.originSourceId===source.id).map(o=><ObligationReceipt onMessage={revealMessage} key={o.id} item={o} rows={detail.obligations??[]} members={members} detail={detail} command={command} refresh={refresh} />)}{guidance ? <ProjectGuidanceReceipt detail={detail} delivery={guidance} command={command} refresh={refresh} /> : source?.requestedTargets.length ? <div className="cc-message-route"><Icon name="arrow" size={12} />{source.requestedTargets.map(id => members.find(m => m.id === id)?.name ?? id).join('、')}</div> : null}</div></article>;
-        })}{missingMessages.map(response => { const member = members.find(m => m.id === response.memberId); const run = detail?.invocations.find(i => i.id === response.invocationId); const body = response.content || pendingText(run); return <article className="cc-message cc-message-member" key={response.id}><Avatar member={member} /><div className="cc-message-content"><div className="cc-message-meta"><strong>{member?.name ?? '成员'}</strong><time>{date(response.createdAt)}</time>{!run && <Status status={response.status} />}</div>{processFor(run)}<div className={`cc-prose ${!body ? 'cc-prose-pending' : ''}`}>{body ? <AgentMarkdown body={body} events={detail?.evidence} invocationId={run?.id} /> : run?.error || (response.status === 'prepared' ? '已分配输入，准备启动。' : pendingApproval?.invocationId === response.invocationId ? '等待你确认以下操作。' : pendingExports.has(response.invocationId) ? '等待你确认文件导出。' : (run && active(run)) ? '正在执行，等待输出…' : '本次执行没有输出正文。')}</div>{detail && run && <NativeProjectActivity showOperations={false} command={command} refresh={refresh} detail={detail} run={run} cancelling={cancelling === run.id} stop={cancel} />}{detail && run && <ReplyRecordButton detail={detail} run={run} onOpen={() => setRecord({room:detail.conversation.id, runId:run.id})} />}</div></article>; })}
+          return <article className={`cc-message cc-message-${message.author}`} id={`message-${message.id}`} tabIndex={-1} key={message.id}><Avatar member={member} user={message.author === 'user'} /><div className="cc-message-content"><div className="cc-message-meta"><strong>{message.importedOrigin ? (message.author==='user'?'用户':'助手') : message.author === 'user' ? '你' : message.author === 'system' ? '协作记录' : member?.name ?? '成员'}</strong><time>{date(message.importedOrigin?.timestamp ?? message.createdAt)}</time>{message.importedOrigin && <span className="cc-message-tag">{message.importedOrigin.carrier==='claude-cli'?'Claude Code':'Codex'} 历史</span>}{source?.kind === 'a2a' && <span className="cc-message-tag">{source.projectRepair ? '退回修订' : source.projectReview?.retestOfRepairInvocationId ? '发起复验' : source.projectReview ? '发起项目评审' : '协作请求'}</span>}</div>{message.replyTo && <a className="cc-reply-reference" href={`#message-${message.replyTo}`}>引用：{detail.messages.find(m => m.id === message.replyTo)?.content.slice(0, 100) || '原消息附件'}</a>}{processFor(run)}<div className="cc-prose">{(source?.kind==='a2a' && prose ? <CollaborationRequest body={message.content} recipients={source.requestedTargets.map(id=>members.find(m=>m.id===id)?.name ?? '成员').join('、')}>{prose}</CollaborationRequest> : prose) || (message.attachmentIds?.length ? '已发送附件' : run && pendingApproval?.invocationId === run.id ? '等待你确认以下操作。' : run && pendingExports.has(run.id) ? '等待你确认文件导出。' : run && active(run) ? '正在执行，等待输出…' : '暂无正文')}</div>{message.attachmentIds?.map(id => { const a = detail.attachments?.find(a => a.id === id); if (a?.mediaType.startsWith('image/')) return <SentImage key={id} attachment={a} />; return <button className="cc-attachment" key={id} onClick={() => { void read<{ content: string; attachment: ConversationAttachment }>(`/api/conversations/${detail.conversation.id}/attachments/${id}`).then(({ content, attachment }) => { const blob = new Blob([content], { type: 'text/plain;charset=utf-8' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = attachment.name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }).catch(e => setError(e.message)); }}>{a?.name ?? id} · {a?.bytes} B</button>; })}{run && <NativeProjectActivity showOperations={false} command={command} refresh={refresh} detail={detail} run={run} cancelling={cancelling === run.id} stop={cancel} />}{run && <ReplyRecordButton detail={detail} run={run} onOpen={() => setRecord({room:detail.conversation.id, runId:run.id, messageId:message.id})} />}{source?.taskRef && <button className="cc-reply-button" onClick={() => openObject({ kind: 'task', conversationId: detail.conversation.id, taskId: source.taskRef!.taskId }, { kind: 'message', messageId: message.id })}>打开相关任务</button>}{run && (detail.artifactVersions ?? []).filter(v => v.origin.actor.kind === 'agent' && v.origin.actor.invocationId === run.id).map(v => <button className="cc-reply-button" key={v.id} onClick={() => openObject({ kind: 'artifact', conversationId: detail.conversation.id, artifactId: v.artifactId, versionId: v.id }, { kind: 'message', messageId: message.id })}>{detail.artifacts?.find(a => a.id === v.artifactId)?.name ?? '产物'} · v{v.number}</button>)}<button className="cc-reply-button" disabled={sending || (!!detail.conversation.archivedAt || !!detail.conversation.deletedAt)} onClick={() => quoteMessage(message)}>引用回复</button><MessageActions raw={sourceMessage === message.id} toggleRaw={message.author === 'member' && message.content ? () => setSourceMessage(id => id === message.id ? undefined : message.id) : undefined} key={message.id} conversations={data?.conversations} message={message} detail={detail} members={members} command={command} refresh={refresh} choose={choose} />{message.author==='user'&&source&&<GuardPendingReceipt source={source} detail={detail} members={members} onQueue={()=>openObject({kind:'tool',tool:'cooperation',conversationId:detail.conversation.id},{kind:'message',messageId:message.id})}/>}
+        {message.author==='user' && source && <ResponsibilityActionList actions={(detail.responsibilityActions??[]).filter(action=>action.policy==='exact-action-v1' && !action.rootId && action.sourceId===source.id && action.conversationId===detail.conversation.id)} detail={detail} members={members} onMessage={revealMessage}/>}{message.author==='user' && source && detail.obligations?.filter(o=>!o.parentId && o.originSourceId===source.id).map(o=><ObligationReceipt progress={byRun} drafts={obligationDrafts.current} onMessage={revealMessage} onSupplement={beginSupplement} supplementDisabled={sending} key={o.id} item={o} rows={detail.obligations??[]} members={members} detail={detail} command={command} refresh={refresh} />)}{guidance ? <ProjectGuidanceReceipt detail={detail} delivery={guidance} command={command} refresh={refresh} /> : source?.requestedTargets.length ? <div className="cc-message-route"><Icon name="arrow" size={12} />{source.requestedTargets.map(id => members.find(m => m.id === id)?.name ?? id).join('、')}</div> : null}</div></article>;
+        })}{missingMessages.map(response => { const member = members.find(m => m.id === response.memberId); const run = detail?.invocations.find(i => i.id === response.invocationId); const body = response.content || (run && byRun.get(run.id)?.preview); return <article className="cc-message cc-message-member" key={response.id}><Avatar member={member} /><div className="cc-message-content"><div className="cc-message-meta"><strong>{member?.name ?? '成员'}</strong><time>{date(response.createdAt)}</time>{!run && <Status status={response.status} />}</div>{processFor(run)}<div className={`cc-prose ${!body ? 'cc-prose-pending' : ''}`}>{body ? <AgentMarkdown body={body} events={detail?.evidence} invocationId={run?.id} /> : run?.error || (response.status === 'prepared' ? '已分配输入，准备启动。' : pendingApproval?.invocationId === response.invocationId ? '等待你确认以下操作。' : pendingExports.has(response.invocationId) ? '等待你确认文件导出。' : (run && active(run)) ? '正在执行，等待输出…' : '本次执行没有输出正文。')}</div>{detail && run && <NativeProjectActivity showOperations={false} command={command} refresh={refresh} detail={detail} run={run} cancelling={cancelling === run.id} stop={cancel} />}{detail && run && <ReplyRecordButton detail={detail} run={run} onOpen={() => setRecord({room:detail.conversation.id, runId:run.id})} />}</div></article>; })}
           {detail && data && detail.projectIntents?.map(intent => <WorkbenchPanel key={intent.id} detail={detail} data={data} intent={intent} command={command} refresh={refresh} visible={!library && !settings && !importing && !sidebar} onResolved={() => { if (selectedRef.current === detail.conversation.id) textarea.current?.focus({preventScroll:true}); }} />)}
         </div>}
-      </div><div className="cc-composer-wrap">{(running.length > 0 || waiting.length > 0) && <div className="cc-live-summary"><span className={running.length ? 'cc-pulse' : ''} /><strong>{pendingApproval ? '成员等待你确认项目操作' : pendingDownload ? '测试依赖等待下载授权' : waitingForExport ? '有文件等待导出授权' : running.length ? `${running.map(r => members.find(m => m.id === r.memberId)?.name ?? '成员').join('、')} 正在推进` : '消息等待投递'}</strong>{waiting.length > 0 && <small>{waiting.length} 项待投递</small>}<button onClick={pendingInteraction ? showPendingInteraction : () => openWorkspace('activity')}>{pendingInteraction ? '查看请求' : '查看动态'} <Icon name="chevron" size={12} /></button></div>}<ComposerDirectory data={data} detail={detail} selected={selected} buttonRef={folderButton} disabled={sending || (selected ? !detail || !!detail.conversation.archivedAt || !!detail.conversation.deletedAt : !eligibleMembers.length)} onChoose={choice => void configureFolder(choice)} onMembers={openRoster} memberCount={selected ? availableMembers.length : draftIds.length}><PrivateComposer key={selected ?? 'new-room'} members={availableMembers} selected={privateTo} set={setPrivateTo} disabled={sending || !!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt} /></ComposerDirectory><form className="cc-composer" onSubmit={event => { event.preventDefault(); void send(); }}>{replyTo && <div className="cc-composer-reference">引用：{detail?.messages.find(m => m.id === replyTo)?.content.slice(0, 100) || '原消息附件'}<button type="button" disabled={sending} onClick={() => setReplyTo(undefined)}>取消引用</button></div>}{attachments.map(a => <DraftFile key={a.id} attachment={a} disabled={sending} remove={() => { setAttachments(old => old.filter(x => x.id !== a.id)); textarea.current?.focus(); }} />)}<label htmlFor="cc-message-input" className="cc-visually-hidden">发送消息</label><textarea id="cc-message-input" ref={textarea} rows={1} maxLength={20000} value={draft} disabled={sending || (!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt)} aria-autocomplete="list" aria-controls={picker.range ? 'cc-mention-list' : undefined}
+      </div><div className="cc-composer-wrap">{(running.length > 0 || waiting.length > 0) && <div className="cc-live-summary"><span className={running.length ? 'cc-pulse' : ''} /><strong>{pendingApproval ? '成员等待你确认项目操作' : pendingDownload ? '测试依赖等待下载授权' : waitingForExport ? '有文件等待导出授权' : running.length ? runningLabel : '消息等待投递'}</strong>{waiting.length > 0 && <small>{waiting.length} 项待投递</small>}<button onClick={pendingInteraction ? showPendingInteraction : () => openWorkspace('activity')}>{pendingInteraction ? '查看请求' : '查看动态'} <Icon name="chevron" size={12} /></button></div>}<ComposerDirectory data={data} detail={detail} selected={selected} buttonRef={folderButton} disabled={sending || (selected ? !detail || !!detail.conversation.archivedAt || !!detail.conversation.deletedAt : !eligibleMembers.length)} command={command} refresh={refresh} onActivity={() => openWorkspace('activity')} onService={() => openWorkspace('preview')} onChoose={choice => void configureFolder(choice)} onMembers={openRoster} memberCount={selected ? availableMembers.length : draftIds.length}><PrivateComposer key={selected ?? 'new-room'} members={availableMembers} selected={privateTo} set={setPrivateTo} disabled={sending || !!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt} /></ComposerDirectory>{sendNotice&&<div className="cc-send-notice" role="status" data-guard-send-state={sendNotice.kind}><span>{sendNotice.message}{sendNotice.kind==='send_failed'?' 原草稿已保留，可再次发送。':''}</span>{sendNotice.kind!=='send_failed'&&selected&&<button type="button" data-guard-send-refresh disabled={confirmingSend===selected} onClick={()=>void confirmSend(selected,sendNotice)}>刷新确认状态</button>}</div>}<form className="cc-composer" onSubmit={event => { event.preventDefault(); void send(); }}>{supplement && <div className="cc-composer-reference cc-supplement-reference" data-supplement-root={supplement.rootId}><span><strong>补充给 {supplement.ownerName}</strong><small>补充事实或资料，由负责人判断下一步。</small></span><button type="button" disabled={sending} onClick={cancelSupplement}>取消补充</button></div>}{!supplement && replyTo && <div className="cc-composer-reference">引用：{detail?.messages.find(m => m.id === replyTo)?.content.slice(0, 100) || '原消息附件'}<button type="button" disabled={sending} onClick={() => setReplyTo(undefined)}>取消引用</button></div>}{attachments.map(a => <DraftFile key={a.id} attachment={a} disabled={sending} remove={() => { setAttachments(old => old.filter(x => x.id !== a.id)); textarea.current?.focus(); }} />)}<label htmlFor="cc-message-input" className="cc-visually-hidden">发送消息</label><textarea id="cc-message-input" ref={textarea} rows={1} maxLength={20000} value={draft} disabled={!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt} aria-autocomplete="list" aria-controls={picker.range ? 'cc-mention-list' : undefined}
         aria-activedescendant={picker.range && picker.options.length ? 'cc-mention-option-'+picker.current : undefined}
         onClick={e=>picker.scan(e.currentTarget)} onBlur={()=>picker.close()}
         onCompositionStart={()=>{picker.composing.current=true;picker.close();}}
@@ -778,8 +939,10 @@ export default function CollaborationApp() {
         onChange={e => {setDraft(e.target.value);picker.scan(e.currentTarget);}} onPaste={e => {
         const files = Array.from(e.clipboardData.files);
         if (files.length) { e.preventDefault(); void upload(files); }
-      }} placeholder={selected ? '继续讨论，或 @成员邀请协作…' : '描述你想完成的事…'} onKeyDown={event => {
-        if (!picker.handleKey(event) && event.key==='Enter' && !event.shiftKey) {event.preventDefault();void send();}
+      }} placeholder={supplement ? '补充事实、资料或要求…' : selected ? '继续讨论，或 @成员邀请协作…' : '描述你想完成的事…'} onKeyDown={event => {
+        if (picker.handleKey(event))return;
+        if(event.key==='Escape' && supplement && !sending){event.preventDefault();cancelSupplement();return;}
+        if (event.key==='Enter' && !event.shiftKey) {event.preventDefault();void send();}
       }} />
       {picker.range && <div className="cc-mention-menu cc-inline-mentions">
         <small>房间成员 · {picker.options.length}</small>
@@ -793,10 +956,10 @@ export default function CollaborationApp() {
       </div>}
       <div className="cc-composer-bottom"><div className="cc-mention-wrap"><button type="button" className="cc-mention-button"
         onMouseDown={e=>e.preventDefault()} onClick={picker.toolbar} aria-label="提及成员" aria-expanded={!!picker.range}
-        disabled={sending || !!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt}>@</button></div><label className="cc-upload-button">＋ 附件<input aria-label="添加图片或文本附件" type="file" multiple accept={attachmentAccept} disabled={sending || (!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt)} onChange={e => { void upload(Array.from(e.target.files ?? [])); e.target.value = ''; }} /></label><span className="cc-composer-hint">Enter 发送 · Shift + Enter 换行</span><button className="cc-send-button" type="submit" disabled={(!draft.trim() && !attachments.length) || (!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt) || sending || !data || (!selected && !availableMembers.length)} aria-label={sending ? '正在发送' : '发送消息'}>{sending ? <span className="cc-send-loading" /> : <Icon name="send" size={19} />}</button></div></form>
+        disabled={sending || !!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt}>@</button></div><label className="cc-upload-button">＋ 附件<input aria-label="添加图片或文本附件" type="file" multiple accept={attachmentAccept} disabled={sending || (!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt)} onChange={e => { void upload(Array.from(e.target.files ?? [])); e.target.value = ''; }} /></label><ResponsibilityGuard checked={responsibilityGuard} onChange={setResponsibilityGuard} unavailable={supplement?'补充信息沿原任务发送，不登记新的责任。':guardReason} disabled={!!supplement||!!detail?.conversation.archivedAt||!!detail?.conversation.deletedAt}/><span className="cc-composer-hint">Enter 发送 · Shift + Enter 换行</span><button className="cc-send-button" type="submit" disabled={guardAwaitingConfirmation || (responsibilityGuard&&(!draft.trim()||!!guardReason)) || (!draft.trim() && !attachments.length) || (!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt) || sending || !data || (!selected && !availableMembers.length)} aria-label={sending ? '正在发送' : supplement ? '发送补充信息' : '发送消息'}>{sending ? <span className="cc-send-loading" /> : <Icon name="send" size={19} />}</button></div></form>
       <div className="cc-route-preview" aria-live="polite" aria-atomic="true"
         aria-busy={Boolean(selected && draft.trim() && !privateTo.length && !sending && !currentPreview)} tabIndex={0}>
-        {privateTo.length ? <span>仅发送给 {privateTo.map(id => members.find(m => m.id === id)?.name ?? id).join('、')}</span>
+        {responsibilityGuard?<span className={guardReason?'cc-guard-route-warning':''}>{guardReason??'下一轮发送 · 责任保障已选择'}</span>:privateTo.length ? <span>仅发送给 {privateTo.map(id => members.find(m => m.id === id)?.name ?? id).join('、')}</span>
           : currentPreview?.routing ? <><Icon name="arrow" size={12} /><span>预计交给 {currentPreview.routing.targets.map(id => members.find(m => m.id === id)?.name ?? id).join('、') || '暂无可用成员'}
             <small>{routingNames[currentPreview.routing.reason] ?? currentPreview.routing.reason} · 发送时再次核验</small></span></>
           : currentPreview?.error ? <span className="cc-preview-note">{currentPreview.error}</span>
@@ -807,7 +970,7 @@ export default function CollaborationApp() {
           if (target.kind === 'memory') return <MemorySection scope="conversation" memories={(detail.memories ?? []).filter(e => e.id === target.entryId)} versions={(detail.memoryVersions ?? []).filter(v => v.id === target.versionId && v.entryId === target.entryId)} conversations={[detail.conversation]} members={members} command={command} refresh={refresh} initialConversationId={detail.conversation.id} targetVersion={target.versionId} visible={viewActive} compact />;
           if (target.kind === 'message') { const message = detail.messages.find(m => m.id === target.messageId); return message && <section className="cc-workspace-document"><small>{message.memberId ? members.find(m => m.id === message.memberId)?.name ?? message.memberId : message.author === 'user' ? '你' : '协作记录'} · {date(message.createdAt)}</small><pre>{message.content}</pre><button onClick={() => locateMessage(message.id)}>定位原消息</button></section>; }
           return <>
-            {page === 'project' && data && <><WorkbenchPanel permissionsOnly visible={viewActive} detail={detail} data={data} command={command} refresh={refresh} /><section className="cc-workspace-members"><div className="cc-section-title"><h3>本会话成员</h3><button onClick={e=>openRoster(e.currentTarget)} aria-label="设置会话成员与默认成员">配置成员</button></div>{members.filter(m => detail.conversation.memberIds.includes(m.id)).map(m => <div className="cc-workspace-member" key={m.id}><Avatar member={m} small /><span><strong>{m.name}</strong><small>{data && memberRuntimeDescription(data,m)}{!m.enabled ? ' · 已停用' : ''}</small></span>{m.id === detail.conversation.defaultMemberId && <small>默认成员</small>}</div>)}<p className="cc-note">成员身份、账户与模型在左侧“成员与运行时”中维护。</p></section></>}
+            {page === 'project' && data && <><WorkbenchPanel permissionsOnly onActivity={() => openTarget({kind:'tool',conversationId:detail.conversation.id,tool:'activity'})} onService={() => openTarget({kind:'tool',conversationId:detail.conversation.id,tool:'preview'})} visible={viewActive} detail={detail} data={data} command={command} refresh={refresh} /><section className="cc-workspace-members"><div className="cc-section-title"><h3>本会话成员</h3><button onClick={e=>openRoster(e.currentTarget)} aria-label="设置会话成员与默认成员">配置成员</button></div>{members.filter(m => detail.conversation.memberIds.includes(m.id)).map(m => <div className="cc-workspace-member" key={m.id}><Avatar member={m} small /><span><strong>{m.name}</strong><small>{data && memberRuntimeDescription(data,m)}{!m.enabled ? ' · 已停用' : ''}</small></span>{m.id === detail.conversation.defaultMemberId && <small>默认成员</small>}</div>)}<p className="cc-note">成员身份、账户与模型在左侧“成员与运行时”中维护。</p></section></>}
             {page === 'preview' && <ProjectPreviewPanel key={detail.conversation.id} conversation={detail.conversation} visible={viewActive} command={command} selectProject={() => openTarget({kind:'tool',conversationId:detail.conversation.id,tool:'project'})} />}
             {page === 'knowledge' && <KnowledgePanel {...common} choose={choose} onClose={closeWorkspace} openLibrary={openLibrary} memoryFocus={memoryFocus} visible={viewActive} onOpenTarget={openTarget} />}
             {page === 'actions' && <ActionPanel {...common} conversations={data?.conversations ?? []} choose={choose} targetId={target.kind === 'action' ? target.actionId : undefined} />}

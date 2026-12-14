@@ -3,6 +3,9 @@ import type { CollaborationInvocation, ConversationDetail } from '../shared/coll
 import { isStopReason, stopReasons } from '../shared/execution-diagnostics';
 import { RuntimeIdentity } from './RuntimeIdentity';
 import { WorkspaceIcon } from './WorkspaceIcon';
+import { ProjectGatewaySummary } from './ProjectGatewaySummary';
+import { diagnosticStep, progressScope } from './reply-progress';
+import { executionInputEvidenceLabel } from './execution-input-evidence';
 
 type RecordProps = { run: CollaborationInvocation; detail: ConversationDetail };
 const labels = {
@@ -35,15 +38,18 @@ export function ReplyExecutionRecord({ run, detail, onClose, onAudit }: RecordPr
     };
   }, [run.id]);
   const milestones: Record<string, string> = {
-    prepared: '已准备输入', exposed: '已向运行时提供输入', accepted: '运行时已接受输入',
-    not_accepted: '运行时未接受输入', session: '收到会话回执', process_exit: '收到进程退出记录',
+    session: '收到会话回执', process_exit: '收到进程退出记录',
     session_replaced: '已更换原生会话', transport_settled: '请求传输已结束',
   };
   const events = detail.evidence.filter(e => e.invocationId === run.id);
   const hasStopRecord = events.some(e => e.kind === 'diagnostic' && e.detail.observation === 'runtime_stop_requested' && isStopReason(e.detail.reason));
+  const scope = progressScope(detail,run);
   const timeline = events.flatMap(e => {
-    let label = milestones[e.kind];
-    if (e.kind === 'diagnostic' && e.detail.observation === 'runtime_stop_requested' && isStopReason(e.detail.reason)) {
+    const diagnostic = scope?.publicDiagnostics && (scope.stages || e.detail.observation!=='work_progress') ? diagnosticStep(e) : undefined;
+    let label = executionInputEvidenceLabel(e,run) ?? milestones[e.kind];
+    if (diagnostic) {
+      label = [diagnostic.label,diagnostic.body,diagnostic.next].filter(Boolean).join(' · ');
+    } else if (e.kind === 'diagnostic' && e.detail.observation === 'runtime_stop_requested' && isStopReason(e.detail.reason)) {
       label = '请求停止 · ' + stopReasons[e.detail.reason];
     } else if (e.kind === 'process_exit' && typeof e.detail.code === 'number') {
       label = '进程退出 · 退出码 ' + e.detail.code;
@@ -62,6 +68,7 @@ export function ReplyExecutionRecord({ run, detail, onClose, onAudit }: RecordPr
     <p className="cc-note">{run.member.name} · {new Date(run.createdAt).toLocaleString('zh-CN')}</p>
     <RuntimeIdentity detail={detail} run={run} />
     {(run.error || run.blockedReason) && <p className="cc-execution-error">{run.blockedReason || run.error}</p>}
+    <ProjectGatewaySummary run={run} evidence={events} />
     <h3>执行过程</h3>
     {timeline.length ? <ol>{timeline.map(e => <li key={e.id}><time>{new Date(e.createdAt).toLocaleTimeString('zh-CN')}</time>{e.label}</li>)}</ol> : <p className="cc-note">尚无执行过程回执。</p>}
     <button type="button" onClick={onAudit}>在工作台查看完整记录</button>

@@ -1,41 +1,61 @@
-import type { AcceptanceEvidence, CollaborationInvocation } from '../shared/collaboration';
-import { useState } from 'react';
+import type { CollaborationInvocation } from '../shared/collaboration';
+import { useState, type KeyboardEvent, type ReactNode } from 'react';
+import { elapsed, isRunning, timeOfDay, type ReplyProgress } from './reply-progress';
 
-const names: Record<string,string> = { Read:'读取文件', workspace_read:'读取文件', workspace_list:'浏览目录', Write:'写入文件', Edit:'修改文件', fileChange:'修改文件', commandExecution:'运行命令', Bash:'运行命令', Glob:'查找文件', Grep:'搜索文件', collaboration_request:'邀请成员协作' };
-type Step = { key:string; reasoning:boolean; label:string; state:string; description:string };
-export function ReplyProcess({run, events, preference, onChange}: {
-  run:CollaborationInvocation; events: AcceptanceEvidence[]; preference?:boolean; onChange:(open:boolean)=>void;
+export function closeDisclosure(event: KeyboardEvent<HTMLDetailsElement>) {
+  if (event.key !== 'Escape' || !event.currentTarget.open) return;
+  event.preventDefault();
+  event.stopPropagation();
+  event.currentTarget.open = false;
+  event.currentTarget.querySelector('summary')?.focus({preventScroll:true});
+}
+
+export function CollaborationRequest({body, recipients, children}: {body:string; recipients:string; children:ReactNode}) {
+  if (body.length <= 180 && body.split('\n').length <= 4) return <>{children}</>;
+  const chars = Array.from(body.replace(/\s+/g,' ').trim());
+  const preview = chars.slice(0,70).join('')+(chars.length>70?'…':'');
+  return <details className="cc-request-content" onKeyDown={closeDisclosure}>
+    <summary><strong>委托给 {recipients} · 查看全文</strong><span>{preview}</span></summary>
+    {children}
+  </details>;
+}
+
+export function ReplyProcess({run, progress, preference, onChange}: {
+  run:CollaborationInvocation; progress:ReplyProgress; preference?:boolean; onChange:(open:boolean)=>void;
 }) {
   const [choice,setChoice] = useState(preference);
-  const active = ['prepared','running','cancel_requested'].includes(run.status);
-  const steps = new Map<string,Step>();
-  let reasonKey = '';
-  for (const e of events) {
-    const d = e.detail;
-    if (e.kind === 'diagnostic' && (d.itemType === 'reasoning' || d.observation === 'reasoning_summary')) {
-      if (d.itemType === 'reasoning' || !reasonKey) reasonKey = e.id;
-      const previous = steps.get(reasonKey);
-      steps.set(reasonKey,{key:reasonKey,reasoning:true,label:'思考',state:'',description:(previous?.description ?? '') + (typeof d.summary === 'string' ? d.summary : '')});
-    }
-    if (e.kind !== 'tool' || typeof d.callId !== 'string') continue;
-    const key = JSON.stringify([d.nativeSessionId,d.nativeTurnId,d.callId]);
-    const old = steps.get(key);
-    const name = typeof d.name === 'string' ? (Object.hasOwn(names,d.name) ? names[d.name]! : d.name) : old?.label ?? '工具调用';
-    const description = [d.commandLabel,d.path,...(Array.isArray(d.paths) ? d.paths : []),typeof d.exitCode === 'number' ? '退出码 '+d.exitCode : undefined].filter(v=>typeof v==='string').join(' · ');
-    let state = old?.state ?? '结果待核查';
-    if (d.state === 'started') state = active ? '进行中' : '未收到结束回执';
-    if (d.state === 'completed' || d.state === 'succeeded') state = '已完成';
-    if (d.state === 'failed' || typeof d.exitCode === 'number' && d.exitCode !== 0) state = '失败';
-    if (old?.state === '失败') state = '失败';
-    steps.set(key,{key,reasoning:false,label:name,state,description:description || old?.description || ''});
-  }
-  if (!steps.size) return null;
-  const open = choice ?? active, rows = [...steps.values()], calls = rows.filter(s=>!s.reasoning).length;
-  return <details className="cc-reply-process" open={open}><summary onClick={e=>{
-    e.preventDefault(); onChange(!open); setChoice(!open);
-  }}>执行过程{calls ? ' · '+calls+' 次工具调用' : ' · 思考'}</summary>
-    <ol>{rows.map(row=><li key={row.key}>{row.description
-      ? <details><summary>{row.label} <small>{row.state}</small></summary><p>{row.description}</p></details>
-      : <span>{row.reasoning && active && row===rows.at(-1) ? '正在思考' : row.label} <small>{row.state}</small></span>}</li>)}</ol>
-  </details>;
+  const active = isRunning(run);
+  const open = choice ?? active;
+  const {rows,recent,lastProgress} = progress;
+  const calls = rows.filter(s=>s.kind==='tool').length;
+  const failed = run.status === 'failed' || run.status === 'interrupted';
+  const visibleSummary = active && recent.label==='公开摘要' ? [...rows].reverse().find(row=>row.kind==='summary')?.body : undefined;
+  const problem = failed ? [...rows].reverse().find(row=>row.kind==='failure') : undefined;
+  const hint = run.teardown !== 'confirmed' && !active ? '先核查原执行是否退出，避免重复操作' :
+    failed ? problem?.next ?? '查看执行记录，核对最后一次回执' : recent.next;
+  const change = (next:boolean) => {setChoice(next);onChange(next);};
+  return <>
+    {(active || failed) && <div className="cc-run-activity" data-activity-run={run.id} data-attention={failed||recent.attention}>
+      <strong>{failed ? problem?.label ?? '执行未完成' : recent.label}</strong>
+      {visibleSummary && <span className="cc-activity-excerpt">{visibleSummary}</span>}
+      <small>最近活动 {timeOfDay(recent.time)}{failed && recent.label!==problem?.label && ' · '+recent.label}
+        {active && ' · '+(lastProgress ? '距上次进展 ' : '已等待 ')+elapsed(lastProgress ?? run.createdAt)}</small>
+      {hint && <span>下一步 · {hint}</span>}
+    </div>}
+    {rows.length > 0 && <details className="cc-reply-process" open={open} onKeyDown={e=>{
+      if (e.key==='Escape' && open) { closeDisclosure(e); change(false); }
+    }}><summary onClick={e=>{
+      e.preventDefault(); change(!open);
+    }}>执行过程{calls ? ' · '+calls+' 次工具调用' : ' · '+rows.length+' 条记录'}</summary>
+      <ol>{rows.map(row=><li key={row.key} data-step={row.kind}>
+        <time dateTime={row.time}>{timeOfDay(row.time)}</time>
+        {row.body && row.kind!=='failure' ? <details onKeyDown={closeDisclosure}>
+          <summary>{row.label}{row.kind==='text' && ' · 非正式交付'} <small>{row.state}</small></summary>
+          <p>{row.body}</p>
+        </details> : <span>{row.label} <small>{row.state}</small></span>}
+        {row.kind==='failure' && row.body && <small>{row.body}</small>}
+        {row.next && <small>当时建议 · {row.next}</small>}
+      </li>)}</ol>
+    </details>}
+  </>;
 }

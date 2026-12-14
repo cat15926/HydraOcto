@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from './execution-runtime-close.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -7,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { RuntimeCapability, RuntimeRequest, RuntimeResult } from '../../shared/collaboration.js';
-import { cliApiSettings, cliEnv, executeTool, JsonProcess, RuntimeOutcomeUnknown, runtimeTools } from './runtime-common.js';
+import { cliApiSettings, cliEnv, executeTool, JsonProcess, RuntimeOutcomeUnknown, runtimeToolErrorText, runtimeTools } from './runtime-common.js';
 
 const exec = promisify(execFile);
 const hostPath = [ '../../scripts/runtime/hermes-host.py', '../../../scripts/runtime/hermes-host.py' ]
@@ -47,7 +48,7 @@ export async function invokeHermes(request: RuntimeRequest, python: string): Pro
   const abort = () => { void proc?.stop().catch(() => {}); };
   try {
     request.signal.throwIfAborted();
-    proc = new JsonProcess(python, ['-I', hostPath], { cwd: dir, env: isolatedEnv(dir),
+    proc = new JsonProcess(python, ['-I', hostPath], { lifecycle:runtimeLifecycle(request), cwd: dir, env: isolatedEnv(dir),
       onExit: (code, signal) => { if (proc?.pid) request.onEvent({ kind: 'process_exit', detail: { confirmed: true, code, signal, transport: 'stdio' } }); } });
     const child = proc;
     if (child.pid) request.onEvent({ kind: 'prepared', detail: { processStarted: true, pid: child.pid } });
@@ -65,12 +66,12 @@ export async function invokeHermes(request: RuntimeRequest, python: string): Pro
           typeof frame.id !== 'string' || !frame.id || calls.has(frame.id)) { abort(); return; }
       calls.add(frame.id);
       accept('Hermes 模型工具调用');
-      void (async () => {
+      void child.callback(async () => {
         let output: unknown;
         try { output = await executeTool(request, frame.params.name, frame.params.arguments, frame.id); }
-        catch { output = { error: '当前执行未获准完成此工具操作。' }; }
+        catch (error) { const fallback='当前执行未获准完成此工具操作。'; output = { error: request.progressPolicy ? runtimeToolErrorText(request,frame.params.name,error,fallback) : fallback }; }
         if (active && !request.signal.aborted) child.send({ id: frame.id, result: output });
-      })().catch(abort);
+      }).catch(abort);
     };
     const ready = await child.call('configure', { session, model: api.model, endpoint: api.baseUrl, key: api.key, tools: allowed })
       .catch(() => { throw new Error('Hermes 启动失败，请检查 0.18.2 安装和 COLLAB_HERMES_PYTHON。'); });

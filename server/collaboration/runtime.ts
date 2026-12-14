@@ -1,3 +1,6 @@
+import {assertNativeProjectAccess,isNativeProjectReadOnly} from './native-project-access.js';
+import { watchProgress } from './execution-progress.js';
+import { runtimeDeadline, runtimeLifecycle } from './execution-runtime-close.js';
 import { runProjectService } from './project-dev-service.js';
 import { isManagedProbeArgv } from './native-command-approval.js';
 import { checkImageTransport } from './runtime-images.js';
@@ -11,8 +14,7 @@ import { acquireProjectVm, canManageProjectRoot } from './project-vm-mount.js';
 import { RuntimeOutcomeUnknown } from './runtime-common.js';
 import { nativeProjectCapability } from './native-project-capability.js';
 import { discoverAccount, projectLoginGuidance, resolveCodexExecutable } from './account-discovery.js';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import {runHostProbe,type HostProbeScope} from './host-probe.js';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,11 +26,10 @@ import { invokeClaude } from './runtime-claude.js';
 import { invokeApi } from './runtime-api.js';
 import { withRuntimeInspection } from './inspection.js';
 import { describeNativeSession, projectSessionIdentity } from './runtime-session.js';
-const exec = promisify(execFile);
 
-async function claudeLoggedIn(path: string): Promise<boolean> {
+async function claudeLoggedIn(path: string,scope:HostProbeScope={}): Promise<boolean> {
   let stdout: string, successful = true;
-  try { ({ stdout } = await exec(path, ['auth', 'status', '--json'], { env: cliEnv(), timeout: 6000, maxBuffer: 64_000 })); }
+  try { ({ stdout } = await runHostProbe(path, ['auth', 'status', '--json'], { env: cliEnv(), timeout: 6000, maxBuffer: 64_000 },scope)); }
   catch (error) {
     const result = error as { code?: number; stdout?: string };
     // A nonzero exit can establish signed-out status, never successful authentication.
@@ -56,19 +57,21 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
     const capabilities = nativeProjectCapability(carrier);
     if (!['codex-app-server','claude-cli'].includes(carrier)) return capabilities;
     if (vm || vmError) {
-      const supported = vmSupports(vm,carrier) && (!grant || (vm?.manageMount ? canManageProjectRoot(vm,grant,privateRoots) : vmSupports(vm,carrier,grant)));
+      const supported = (grant?.mode!=='project-read-only'||vm?.readOnlyProtocol==='project-fs-ro-v1') && vmSupports(vm,carrier) && (!grant || (vm?.manageMount ? canManageProjectRoot(vm,grant,privateRoots) : vmSupports(vm,carrier,grant)));
       const registered = (carrier==='codex-app-server' || carrier==='claude-cli') && vm?.officialExecutors?.includes(carrier);
-      capabilities.cli = {available:!!(supported && registered), reason:supported && registered ?
+      const readOnlySupported=!!supported&&vm?.readOnlyProtocol==='project-fs-ro-v1';
+      capabilities.cli = {...(readOnlySupported?{projectReadOnly:true as const}:{}),available:!!(supported && registered), reason:supported && registered ?
         (carrier==='codex-app-server' ? '官方登录由本机 Codex 核验，原生命令在项目虚拟机运行。' : '官方登录由本机 Claude Code 核验，项目命令通过工作台在虚拟机运行。') :
         vmError ?? (registered ? '此目录不适用于已登记的项目执行器。' : '此执行器尚未登记官方登录项目工作；原有只读协作仍可使用。')};
-      capabilities.api = {available:supported, reason: supported ? '已登记本机 Linux 项目执行器，派发时复核目录和运行版本。' :
+      capabilities.api = {...(readOnlySupported?{projectReadOnly:true as const}:{}),available:supported, reason: supported ? '已登记本机 Linux 项目执行器，派发时复核目录和运行版本。' :
         vmError ?? (grant ? '该目录或成员尚未登记到本机 Linux 执行器。' : '此成员的虚拟机承载尚未通过验证。')};
     }
     return capabilities;
   };
   return withRuntimeInspection({
+    executionClosePolicy:'drain-v1',
     async runProjectService(request) {
-      if (!vm) throw new Error('请先登记项目 Linux 虚拟机。');
+      if (!vm) { request.teardown?.(true); throw new Error('请先登记项目 Linux 虚拟机。'); }
       await runProjectService(vm,privateRoots,()=>authorTests.size>0,request);
     },
     projectLoginGuidance:()=>projectLoginGuidance(configuredCodex),
@@ -97,18 +100,34 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
     async invoke(input: RuntimeRequest) {
       const projectTest = input.mayRunProjectNpmTest || input.projectReview?.npmTest;
       const executionBudget=options.timeoutMs ?? (projectTest ? 600_000 : 180_000);
-      const timeout=AbortSignal.timeout(executionBudget);
+      const lifecycle=runtimeLifecycle(input);
+      const adaptive=input.progressPolicy==='adaptive-v1' && lifecycle;
+      const deadline=runtimeDeadline(input,adaptive ? options.timeoutMs : executionBudget);
+      const watch=adaptive ? watchProgress(input,adaptive) : undefined;
       let exposed = false, nativeHostStarted = false, nativeTerminal = false;
-      const request: RuntimeRequest = { ...input, signal: AbortSignal.any([input.signal, timeout]), onEvent: event => {
+      const request: RuntimeRequest = { ...input, ...watch?.callbacks, signal: deadline.signal, onEvent: event => {
         if (event.kind === 'exposed' || event.kind === 'accepted') exposed = true;
         if (event.kind === 'prepared' && event.detail.processStarted === true) nativeHostStarted = true;
-        if (event.kind === 'diagnostic' && event.detail.observation === 'native_terminal') nativeTerminal = true;
+        if (event.kind === 'diagnostic' && event.detail.observation === 'native_terminal') {
+          nativeTerminal = true;
+          if (event.detail.protocol === input.member.carrier) lifecycle?.seal('native_terminal');
+        }
         input.onEvent(event);
+        watch?.observe(event);
       } };
-      const recordStop = () => input.onEvent({kind:'diagnostic', detail:{
-        observation:'runtime_stop_requested',
-        reason:timeout.aborted && timeout.reason === request.signal.reason ? 'execution_deadline' : 'stop_requested',
-      }});
+      const recordStop = () => {
+        try {
+          input.onEvent({kind:'diagnostic',detail:{
+            observation:'runtime_stop_requested',
+            reason:deadline.expired() ? 'execution_deadline' :
+              watch && lifecycle?.snapshot().stopReason==='execution_stalled' ? 'execution_stalled' : 'stop_requested',
+          }});
+        } catch {
+          // Abort listeners run outside invoke's rejection path. Missing stop
+          // evidence must preserve the lease, not escape as an uncaught error.
+          lifecycle?.quarantine('evidence_unavailable');
+        }
+      };
       request.signal.addEventListener('abort',recordStop,{once:true});
       try {
       const api = request.member.carrier.endsWith('-api');
@@ -122,6 +141,7 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
         }
       }
       checkImageTransport(request);
+      assertNativeProjectAccess(request);
       if (!['cli', 'api'].includes(request.account.auth) || (api && request.account.auth !== 'api')) throw new Error('Account authentication does not match runtime.');
       if (!supportsAccount(request.member.carrier, request.account)) throw new Error('Account provider does not match runtime.');
       request.signal.throwIfAborted();
@@ -132,20 +152,22 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
         throw new Error(request.projectWork ? '请先为「Codex 项目专用登录」完成官方登录，再提交项目委托。' : '此账户专用于已授权的项目工作。请在项目会话中发送修改或测试委托。');
       }
       if (request.projectWork) {
+        if(lifecycle&&!request.deferProjectRelease)throw new Error('Project close owner is unavailable.');
         const capability = projectMatrix(request.member.carrier, request.workspaceGrant)[request.account.auth];
         if (!vm || !request.workspaceGrant || !capability.available) throw new Error(capability.reason);
-        const lease = await acquireProjectVm(vm,request.workspaceGrant,request.signal,privateRoots);
+        const lease = await acquireProjectVm(vm,request.workspaceGrant,request.signal,privateRoots,lifecycle);
         let project: Awaited<ReturnType<typeof prepareProjectCli>> | undefined;
+        let hostFileServiceConfirmed=true;
         const testLifetime = new AbortController();
-        const canCheckEnvironment = request.member.carrier === 'codex-app-server' && request.workspaceGrant.nativeFileApprovals === true &&
+        const canCheckEnvironment = !isNativeProjectReadOnly(request) && request.member.carrier === 'codex-app-server' && request.workspaceGrant.nativeFileApprovals === true &&
           !request.visibility && !request.projectReview && request.toolPolicyVersion === 'cross-action-v1';
         const author: AuthorTest = {vm:lease.vm, grant:request.workspaceGrant, confirmed:true,canCheckEnvironment,canRunNpm:!!request.mayRunProjectNpmTest,
           signal:AbortSignal.any([request.signal,testLifetime.signal])};
         if (canCheckEnvironment || request.mayRunProjectNpmTest) authorTests.set(request.invocationId,author);
         const official=request.account.auth==='cli';
-        let detach: (()=>void) | undefined;
+        let detach: (()=>void|Promise<void>) | undefined;
         try {
-          if (official && request.member.carrier==='claude-cli' && !await claudeLoggedIn(claude).catch(()=>false)) throw new Error('请先在本机终端运行 claude auth login 完成官方登录，再发送项目委托。');
+          if (official && request.member.carrier==='claude-cli' && !await claudeLoggedIn(claude,request).catch(()=>false)) throw new Error('请先在本机终端运行 claude auth login 完成官方登录，再发送项目委托。');
           project = await prepareProjectCli(lease.vm, request);
           if (official) {
             detach=await attachOfficialExecutor(project,request);
@@ -162,21 +184,29 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
           if (!project.treeExited || !author.confirmed) throw new RuntimeOutcomeUnknown('虚拟机执行域退出待核查。');
           return result;
         } catch (error) {
+          if(isNativeProjectReadOnly(request)&&error instanceof RuntimeOutcomeUnknown){hostFileServiceConfirmed=false;nativeHostStarted=true;}
           if (official && project?.launched) await project.close();
           if ((exposed && !nativeTerminal) || (project?.launched && !project.treeExited)) throw new RuntimeOutcomeUnknown('虚拟机执行结果待核查，项目原文件可能已修改。平台不会重发。');
           throw error;
         } finally {
           if (project?.launched) nativeHostStarted = true;
           try {
-            detach?.();
-            await project?.close();
+            await detach?.();
+            try {await project?.close();} catch(error){hostFileServiceConfirmed=false;throw error;}
             if (official && project?.treeExited) input.onEvent({kind:'process_exit',detail:{transport:'linux-project-executor',confirmed:true}});
           }
           finally {
             authorTests.delete(request.invocationId);
             testLifetime.abort();
             await author.active?.catch(() => {});
-            await lease.release(author.confirmed && (!project?.launched || project.treeExited));
+            const localSafe=hostFileServiceConfirmed && author.confirmed && (!project?.launched || project.notStarted || project.treeExited);
+            if(lifecycle){
+              try{request.deferProjectRelease!(async receipt=>{
+                const same=JSON.stringify(receipt.identity)===JSON.stringify(lifecycle.identity);
+                await lease.release(localSafe&&same&&receipt.closePersisted&&receipt.releaseEligible);
+                if(!lease.release.confirmed())throw new RuntimeOutcomeUnknown('原项目租约未取得准确释放证据。');
+              });}catch{await lease.release(false);throw new RuntimeOutcomeUnknown('Project lease close registration failed.');}
+            }else await lease.release(localSafe);
           }
         }
       }
@@ -188,7 +218,7 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
         try {
           const isolated = { ...request, cwd };
           if (request.member.carrier === 'codex-app-server') return await invokeCodex(isolated,codex);
-          if (request.account.auth === 'cli' && !await claudeLoggedIn(claude)) throw new Error('Claude 评审需要所选官方 CLI 账户登录。');
+          if (request.account.auth === 'cli' && !await claudeLoggedIn(claude,request)) throw new Error('Claude 评审需要所选官方 CLI 账户登录。');
           return await invokeClaude(isolated,claude);
         } finally { await rm(cwd,{recursive:true,force:true}); }
       }
@@ -202,7 +232,7 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
       if (request.member.carrier === 'claude-cli') {
         if (request.account.auth === 'api') return await invokeClaude(request,claude,undefined,executionBudget);
         let loggedIn = false;
-        try { loggedIn = await claudeLoggedIn(claude); } catch { /* No credential details enter persisted errors. */ }
+        try { loggedIn = await claudeLoggedIn(claude,request); } catch { /* No credential details enter persisted errors. */ }
         if (!loggedIn) { request.onEvent({ kind: 'not_accepted', detail: { reason: 'Claude official CLI login is unavailable; no model request sent.' } }); throw new Error('Claude CLI requires official login: claude auth login. API keys must use an API account.'); }
         return await invokeClaude(request, claude);
       }
@@ -215,6 +245,12 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
         throw error;
       } finally {
         request.signal.removeEventListener('abort',recordStop);
+        watch?.dispose();
+        deadline.dispose();
+        if(lifecycle&&!exposed&&!nativeHostStarted){
+          const native=lifecycle.snapshot().resources.filter(r=>r.kind==='native');
+          if(native.every(r=>!r.startedEvidenceId&&r.confirmation?.proof==='not_started'))input.onEvent({kind:'diagnostic',detail:{observation:'execution_not_started',scope:'runtime',lifecycleId:lifecycle.identity.lifecycleId,contractId:lifecycle.identity.contractId}});
+        }
       }
     },
     async probe() {
@@ -223,7 +259,7 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
         (async (): Promise<RuntimeCapability> => {
           const base = { carrier: 'codex-app-server' as const, append: false as const, authentication: 'cli' as const, verified: 'unverified' as const };
           let version: string;
-          try { version = (await exec(codex, ['--version'], { env: cliEnv(), timeout: 6000, maxBuffer: 64_000 })).stdout.trim().slice(0, 160); } catch { return { ...base, installed: false, available: false, reason: 'Codex CLI unavailable.' }; }
+          try { version = (await runHostProbe(codex, ['--version'], { env: cliEnv(), timeout: 6000, maxBuffer: 64_000 })).stdout.trim().slice(0, 160); } catch { return { ...base, installed: false, available: false, reason: 'Codex CLI unavailable.' }; }
           let args: string[];
           try { args = await isolatedCodexArgs(codex); } catch { return { ...base, version, installed: true, available: false, reason: 'Codex configuration isolation probe failed.' }; }
           const process = new JsonProcess(codex, args, { env: cliEnv() });
@@ -242,7 +278,7 @@ export function createCollaborationRuntime(options: { codexPath?: string; claude
         (async (): Promise<RuntimeCapability> => {
           const base = { carrier: 'claude-cli' as const, append: false as const, authentication: 'cli' as const, verified: 'unverified' as const };
           let version: string;
-          try { version = (await exec(claude, ['--version'], { env: cliEnv(), timeout: 6000, maxBuffer: 64_000 })).stdout.trim().slice(0, 160); } catch { return { ...base, installed: false, available: false, reason: 'Claude CLI unavailable.' }; }
+          try { version = (await runHostProbe(claude, ['--version'], { env: cliEnv(), timeout: 6000, maxBuffer: 64_000 })).stdout.trim().slice(0, 160); } catch { return { ...base, installed: false, available: false, reason: 'Claude CLI unavailable.' }; }
           try {
             const available = await claudeLoggedIn(claude);
             return { ...base, version, installed: true, available, ...(available ? {} : { loginRequired: true, reason: 'Official Claude CLI login required; API environment credentials are kept separate.' }) };

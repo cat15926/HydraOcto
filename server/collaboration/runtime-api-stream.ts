@@ -1,7 +1,7 @@
 // Providers can return a buffered JSON message or an SSE stream to the same request.
 import type { Json } from './runtime-common.js';
 
-export async function readProviderMessage(response: Response, anthropic: boolean, emit: (text: string) => void) {
+export async function readProviderMessage(response: Response, anthropic: boolean, emit: (text: string) => void, activity?: (n:number)=>void, failure?: (code:unknown)=>void) {
   if (!response.body) throw new Error('Model API returned no body.');
   const streamed = response.headers.get('content-type')?.includes('text/event-stream') === true;
   const reader = response.body.getReader(), decoder = new TextDecoder();
@@ -14,7 +14,7 @@ export async function readProviderMessage(response: Response, anthropic: boolean
     dataLines = [];
     if (payload === '[DONE]') { ended = true; return; }
     const frame = JSON.parse(payload);
-    if (frame.error) throw new Error('Model stream failed.');
+    if (frame.error) { failure?.(frame.error.code ?? frame.error.type); throw new Error('Model stream failed.'); }
     if (anthropic) {
       if (frame.type === 'message_start') message = frame.message;
       if (!message) return;
@@ -22,6 +22,8 @@ export async function readProviderMessage(response: Response, anthropic: boolean
       if (frame.type === 'content_block_delta') {
         const block = message.content[frame.index], delta = frame.delta;
         if (block.type === 'text' && delta.type === 'text_delta') { block.text += delta.text; emit(delta.text); }
+        if (delta.type === 'input_json_delta' && typeof delta.partial_json==='string') activity?.(delta.partial_json.length);
+        if (delta.type === 'thinking_delta' && typeof delta.thinking==='string') activity?.(delta.thinking.length);
         if (delta.type === 'input_json_delta') inputs.set(frame.index,(inputs.get(frame.index) ?? '') + delta.partial_json);
         if (delta.type === 'thinking_delta') block.thinking += delta.thinking;
         if (delta.type === 'signature_delta') block.signature = delta.signature;
@@ -36,12 +38,14 @@ export async function readProviderMessage(response: Response, anthropic: boolean
       const out = message.choices[0], delta = choice.delta ?? {};
       if (delta.role) out.message.role = delta.role;
       if (typeof delta.content === 'string') { out.message.content += delta.content; emit(delta.content); }
+      if (typeof delta.reasoning_content === 'string') activity?.(delta.reasoning_content.length);
       if (typeof delta.reasoning_content === 'string') out.message.reasoning_content = (out.message.reasoning_content ?? '') + delta.reasoning_content;
       for (const part of delta.tool_calls ?? []) {
         const call = calls.get(part.index) ?? {function:{name:'',arguments:''}};
         if (part.id) call.id = part.id;
         if (part.type) call.type = part.type;
         call.function.name += part.function?.name ?? '';
+        if(typeof part.function?.arguments==='string') activity?.(part.function.arguments.length);
         call.function.arguments += part.function?.arguments ?? '';
         calls.set(part.index,call);
       }

@@ -1,3 +1,4 @@
+import { isNativeProjectGrant } from '../../shared/collaboration.js';
 import { createHash } from 'node:crypto';
 import type { ExecutionContractSnapshot, NativeSessionIdentity, RuntimeUsage } from '../../shared/collaboration.js';
 import { requiresFreshMemberContext } from './member-context.js';
@@ -14,6 +15,17 @@ export function sessionFingerprint(contract: ExecutionContractSnapshot, identity
       generation:contract.memberContext.generation, factors:digest(contract.memberContext.factors)
     }}),
     ...(contract.obligationPolicy && {obligationPolicy:true}),
+    ...(contract.followupPolicy && {followupPolicy:contract.followupPolicy}),
+    ...(contract.responsibilityGuard && {responsibilityGuard:contract.responsibilityGuard}),
+    ...(contract.reportOutcomeReviewPolicy && {reportOutcomeReviewPolicy:contract.reportOutcomeReviewPolicy}),
+    ...(contract.toolGuidancePolicy && {toolGuidancePolicy:contract.toolGuidancePolicy}),
+    ...(contract.verificationPolicy && {verificationPolicy:contract.verificationPolicy}),
+    ...(contract.progressPolicy && {progressPolicy:contract.progressPolicy}),
+    ...(contract.executionClosePolicy && {executionClosePolicy:contract.executionClosePolicy}),
+    ...(contract.actionCustodyPolicy && {actionCustodyPolicy:contract.actionCustodyPolicy}),
+    ...(contract.reportContinuationPolicy && {reportContinuationPolicy:contract.reportContinuationPolicy}),
+    ...(contract.waitPresentationPolicy && {waitPresentationPolicy:contract.waitPresentationPolicy}),
+    ...(contract.responsibilityReferencePolicy && {responsibilityReferencePolicy:contract.responsibilityReferencePolicy}),
     ...(contract.externalScope && {externalScope:contract.externalScope}),
     ...(contract.itemNames && {itemNames:contract.itemNames}),
     ...(contract.itemEvidenceField && {itemEvidenceField:contract.itemEvidenceField}),
@@ -27,8 +39,8 @@ export function sessionFingerprint(contract: ExecutionContractSnapshot, identity
     ...(contract.continuationPolicy && {continuationPolicy:contract.continuationPolicy}),
     ...(imageInvocationId ? { imageInvocationId } : {}),
     ...(contract.visibilityEpoch !== undefined ? { visibility: contract.visibility, visibilityEpoch: contract.visibilityEpoch } : {}),
-    ...(contract.workspaceGrant?.mode === 'project-work' ? {
-      project: { mode: contract.projectWork ? 'project-work' : 'read-only', revision: contract.workspaceGrant.revision,
+    ...(isNativeProjectGrant(contract.workspaceGrant) ? {
+      project: { mode: contract.projectWork ? contract.projectAccessMode ?? 'project-work' : 'read-only', revision: contract.workspaceGrant.revision,
         device: contract.workspaceGrant.device, inode: contract.workspaceGrant.inode, binding: contract.workspaceGrant.memberBindings?.[m.id] },
     } : {}),
     ...(contract.projectContinuity ? { projectContinuity:'vm-checkpoint-v1' } : {}),

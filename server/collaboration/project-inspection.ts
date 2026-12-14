@@ -1,6 +1,7 @@
 import { relative, isAbsolute } from 'node:path';
 import type { AcceptanceEvidence, CollaborationInvocation, ProjectInspectionSnapshot } from '../../shared/collaboration.js';
-import { AppError, now } from '../store.js';
+import { AppError, canonical, now } from '../store.js';
+import { verifyWorkspace } from './workbench.js';
 import type { CollaborationStore } from './store.js';
 import { projectFileDigest, safeProjectPath } from './project-file-read.js';
 
@@ -55,15 +56,30 @@ export class ProjectInspection {
       source.excerptRefs?.length || source.conversationId!==cid || !source.requestedTargets.includes(run.memberId)) {
       throw new AppError(404,'此执行没有可访问的项目现场。');
     }
-    return {run,contract};
+    return {run,contract,source};
   }
 
   private activeGrant(cid:string,id:string) {
-    const {run,contract}=this.context(cid,id), g=contract.workspaceGrant;
-    if (!g || g.mode!=='project-work' || g.conversationId!==cid || !g.memberIds?.includes(run.memberId)) return;
+    const {run,contract,source}=this.context(cid,id), g=contract.workspaceGrant;
+    if (!g || g.conversationId!==cid || !g.memberIds?.includes(run.memberId)) return;
     try {
       this.store.visibility.validateInvocation(id);
-      return this.store.projectReviews.requireGrant(cid,run.memberId,g.revision,g);
+      if (g.mode==='project-work') {
+        if ((contract.projectAccessMode && contract.projectAccessMode!=='project-work') ||
+            (source.projectAccessMode && source.projectAccessMode!=='project-work')) return;
+        return this.store.projectReviews.requireGrant(cid,run.memberId,g.revision,g);
+      }
+      // An observation does not grant author/reviewer capabilities. Native RO
+      // requires its own exact source, frozen contract and current grant binding.
+      if (g.mode!=='project-read-only' || contract.projectAccessMode!=='project-read-only' ||
+          source.projectAccessMode!=='project-read-only' || source.id!==contract.primarySourceId ||
+          source.revision!==contract.sourceRevision || source.projectGrantRevision!==g.revision) return;
+      const current=this.store.workbench.conversation(cid), binding=this.store.workbench.projectMemberBinding(run.memberId);
+      if (current.archivedAt || current.deletedAt || current.importedFor || !current.memberIds.includes(run.memberId) ||
+          !current.workspaceGrant || canonical(current.workspaceGrant)!==canonical(g) || !binding ||
+          g.memberBindings?.[run.memberId]!==binding) return;
+      verifyWorkspace(g);
+      return g;
     } catch (error) {
       if (!(error instanceof AppError)) throw error;
     }

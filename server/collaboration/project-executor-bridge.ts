@@ -1,4 +1,5 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import type {ExecutionLifecycle} from '../../shared/execution-lifecycle.js';
+import { randomBytes,randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { CliTransport } from './runtime-common.js';
@@ -7,7 +8,7 @@ const messageLimit = 2_000_000;
 const trafficLimit = 64_000_000;
 
 /** Adapt one app-server environment connection to the already isolated guest process. */
-export async function startProjectExecutorBridge(start: () => CliTransport) {
+export async function startProjectExecutorBridge(start: () => CliTransport,lifecycle?:ExecutionLifecycle) {
   let transport: CliTransport | undefined;
   const capability = randomBytes(32).toString('base64url');
   const credential = Buffer.from('Bearer ' + capability);
@@ -21,6 +22,21 @@ export async function startProjectExecutorBridge(start: () => CliTransport) {
   let guestExited = false;
   let pending = '';
   let traffic = 0;
+  const ticket=lifecycle?.begin({id:'executor-bridge:'+randomUUID(),kind:'host',business:'not_tracked'});
+  const pendingWrites=new Set<Promise<void>>();
+  let bound=false, drained:Promise<void>|undefined;
+  let resolveHttp!:()=>void,resolveWs!:()=>void;
+  const httpClosed=new Promise<void>(resolve=>{resolveHttp=resolve;});
+  const wsClosed=new Promise<void>(resolve=>{resolveWs=resolve;});
+  http.once('close',()=>resolveHttp());sockets.once('close',()=>resolveWs());
+  function drain():Promise<void>{return drained??=(async()=>{
+    close();if(!lifecycle)return;
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    try{
+      await Promise.race([Promise.all([bound?httpClosed:Promise.resolve(),wsClosed,(async()=>{while(pendingWrites.size)await Promise.allSettled([...pendingWrites]);})()]),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('Executor bridge callbacks did not settle.')),3000);timer.unref();})]);
+      ticket!.confirm({proof:bound?'host_request_settled':'not_started',evidenceId:'bridge-closed:'+randomUUID()});
+    }catch(error){ticket!.markUnknown('callback_unfinished');throw error;}finally{clearTimeout(timer);}
+  })();}
 
   function close() {
     if (closed) return;
@@ -46,7 +62,7 @@ export async function startProjectExecutorBridge(start: () => CliTransport) {
   try {
     await new Promise<void>((resolve, reject) => {
       http.once('error', reject);
-      http.listen(0, '127.0.0.1', () => { http.off('error', reject); resolve(); });
+      http.listen(0, '127.0.0.1', () => { http.off('error', reject);bound=true;ticket?.started('bridge-listening:'+randomUUID());resolve(); });
     });
     const address = http.address();
     if (!address || typeof address === 'string') throw new Error('无法连接本次项目执行器。');
@@ -65,6 +81,7 @@ export async function startProjectExecutorBridge(start: () => CliTransport) {
         ws.on('error', close);
         ws.on('message', (raw, binary) => {
           if (closed) return;
+          if(lifecycle&&lifecycle.snapshot().phase!=='active'){close();return;}
           if (binary || !Buffer.isBuffer(raw) || !account(raw.length)) { close(); return; }
           try {
             const text = raw.toString('utf8');
@@ -89,15 +106,20 @@ export async function startProjectExecutorBridge(start: () => CliTransport) {
           pending = pending.slice(end + 1);
           if (Buffer.byteLength(text) > messageLimit || peer.bufferedAmount > messageLimit) { close(); return; }
           checkObject(text);
-          peer.send(text, error => { if (error) close(); });
+          if(!lifecycle)peer.send(text,error=>{if(error)close();});
+          else{
+            const write=new Promise<void>(resolve=>peer!.send(text,error=>{if(error)close();resolve();}));
+            pendingWrites.add(write);void write.finally(()=>pendingWrites.delete(write)).catch(()=>{});
+          }
         }
         if (Buffer.byteLength(pending) > messageLimit) close();
       } catch { close(); }
     }, () => { guestExited = true; close(); }, close);
     if (closed) throw new Error('本次项目执行器已关闭。');
-    return { url: 'ws://' + authority + '/', capability, close };
+    return { url: 'ws://' + authority + '/', capability, close, drain };
   } catch (error) {
     close();
+    if(lifecycle)await drain();
     throw error;
   }
 }
