@@ -22,7 +22,7 @@ const historicalSource = process.env.HYDRA_COMPATIBILITY_BASELINE;
 const historicalSchema=Number(process.env.HYDRA_COMPATIBILITY_SCHEMA??18);
 assert([18,19,20].includes(historicalSchema),'Explicit historical compatibility schema must be 18, 19 or 20.');
 const baselines = [
-  { label: 'disabled-feature contract', source: repository, schema:22 },
+  { label: 'disabled-feature contract', source: repository, schema:23 },
   ...(historicalSource ? [{ label: `historical schema${historicalSchema} source`, source: resolve(historicalSource), schema:historicalSchema }] : []),
 ];
 const epoch = Date.parse('2031-03-04T05:06:00.000Z');
@@ -150,7 +150,7 @@ for (const baseline of baselines) for (const scenario of [
   const h = seed(baseline.source, scenario);
   try {
     assert.equal(h.baseline.schema, baseline.schema);
-    assert.equal(h.owner.db.prepare('SELECT version FROM cc_schema').get()!.version, 22);
+    assert.equal(h.owner.db.prepare('SELECT version FROM cc_schema').get()!.version, 23);
     assert.equal(h.owner.db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
     assert.deepEqual(h.owner.db.prepare('PRAGMA foreign_key_check').all(), []);
     // Enabling the feature on a real disk reopen must be a read-compatible change.

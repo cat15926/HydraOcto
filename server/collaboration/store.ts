@@ -1,4 +1,5 @@
 import {runtimeMemberContextMode} from './member-context.js';
+import { ContractHistory, migrateContractHistory } from './contract-history.js';
 import {McpFailure} from './execution-failure.js';
 import {canReportProgress} from './work-progress.js';
 import { isNativeProjectGrant } from '../../shared/collaboration.js';
@@ -32,7 +33,7 @@ import { ProjectIntents } from './project-intents.js';
 import { verifyWorkspace, WorkbenchService } from './workbench.js';
 import { ArtifactService } from './artifacts.js';
 import { InteractionService } from './interactions.js';
-import { CooperationService, compareSources } from './cooperation.js';
+import { CooperationService, compareSources, unresolvedSourceSql } from './cooperation.js';
 import { RoomMemberService } from './room-members.js';
 import { migrateOpinions } from './opinions.js';
 import { migrateVersionPackages, VersionPackageService } from './version-packages.js';
@@ -48,6 +49,10 @@ const id = () => randomUUID();
 const pendingPublicText='成员已提交交付正文，结果见原委托。';
 const hash = (v: unknown) => createHash('sha256').update(canonical(v)).digest('hex');
 const terminal = new Set(['succeeded', 'failed', 'interrupted', 'cancelled']);
+// Keep these predicates identical in the partial indexes and scheduler queries.
+// An interrupted execution can be terminal without releasing its member.
+const unfinishedSql = `coalesce(json_extract(value,'$.status'),'') NOT IN ('${[...terminal].join("','")}')`;
+const occupiedSql = `(${unfinishedSql} OR json_extract(value,'$.teardown') IS NOT 'confirmed')`;
 const supported = Object.keys(carrierNames);
 function checkText(value: unknown, name: string, max = 20000): asserts value is string { if (typeof value !== 'string' || !value.trim() || value.length > max) throw new AppError(400, `${name} must contain 1–${max} characters.`); }
 export interface Admission { batch: DispatchBatch; invocations: CollaborationInvocation[] }
@@ -69,6 +74,7 @@ export class CollaborationStore {
   readonly obligations: ObligationService;
   readonly responsibilityActions: ResponsibilityActionService;
   private readonly executionCloses: ExecutionCloseStore;
+  private readonly contractHistory: ContractHistory;
   readonly db;
   readonly roomMembers: RoomMemberService;
   readonly tasks: OrdinaryTaskService;
@@ -88,6 +94,7 @@ export class CollaborationStore {
   private emitted: CollaborationEvent[] | undefined;
   constructor(readonly owner: Store, readonly options: { executionClosePolicy?: 'drain-v1'; atomicFollowup?: boolean; externalOperations?: import('./external-operations.js').ExternalOperationAdapter; mcpReaders?: McpReaders; workspace?: string; artifactDir?: string; singleProjectVm?: boolean; clock?: () => number; workspaceChangeBlock?: (conversationId:string) => import('../../shared/project-preview.js').WorkspaceChangeBlock | undefined; projectWorkAvailability?: (member: Member, account: CollaborationAccount, grant?: Conversation['workspaceGrant']) => { available: boolean; reason?: string; projectReadOnly?: true } } = {}) {
     this.db = owner.db;
+    this.contractHistory = new ContractHistory(this.db);
     this.executionCloses = new ExecutionCloseStore({db:this.db,tx:fn=>this.tx(fn),invocation:id=>this.invocation(id),contract:id=>this.contract(id),
       saveInvocation:i=>this.saveInvocation(i),event:(cid,type,data)=>this.event(cid,type,data),validateJobAuthorization:id=>{this.requireProjectCapability(id,'projectPreview');},released:i=>{
         if(terminal.has(i.status)&&i.acceptance==='accepted')this.cooperation.observeTerminalEvidence(i);
@@ -133,9 +140,18 @@ export class CollaborationStore {
       CREATE TABLE IF NOT EXISTS cc_evidence (id TEXT PRIMARY KEY, invocation_id TEXT NOT NULL REFERENCES cc_invocations(id), value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS cc_events (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL REFERENCES cc_conversations(id), type TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS cc_sources_conversation ON cc_sources(conversation_id,sequence);
+      CREATE INDEX IF NOT EXISTS cc_unresolved_sources ON cc_sources(id) WHERE ${unresolvedSourceSql};
+      CREATE INDEX IF NOT EXISTS cc_unfinished_invocations ON cc_invocations(json_extract(value,'$.status')) WHERE ${unfinishedSql};
+      CREATE INDEX IF NOT EXISTS cc_occupied_members ON cc_invocations(conversation_id,member_id) WHERE ${occupiedSql};
       CREATE INDEX IF NOT EXISTS cc_delivery_status ON cc_deliveries(status,source_id);
       CREATE INDEX IF NOT EXISTS cc_invocation_member ON cc_invocations(conversation_id,member_id);
+      CREATE INDEX IF NOT EXISTS cc_invocation_account_revision ON cc_invocations(
+        json_extract(account_snapshot,'$.id'),coalesce(json_extract(account_snapshot,'$.revision'),1));
       CREATE INDEX IF NOT EXISTS cc_event_conversation ON cc_events(conversation_id,id);
+      CREATE INDEX IF NOT EXISTS cc_evidence_invocation ON cc_evidence(invocation_id);
+      CREATE INDEX IF NOT EXISTS cc_batches_source ON cc_batches(source_id);
+      CREATE INDEX IF NOT EXISTS cc_consumptions_source ON cc_consumptions(source_id);
+      CREATE INDEX IF NOT EXISTS cc_responses_conversation ON cc_responses(conversation_id);
       CREATE INDEX IF NOT EXISTS cc_messages_conversation ON cc_messages(conversation_id);
     `);
     this.migrate();
@@ -162,6 +178,8 @@ export class CollaborationStore {
         CREATE TABLE IF NOT EXISTS cc_payloads (id TEXT PRIMARY KEY,prompt TEXT NOT NULL,digest TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS cc_recovery_checks (id TEXT PRIMARY KEY,invocation_id TEXT NOT NULL REFERENCES cc_invocations(id),value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS cc_hold_rechecks (id TEXT PRIMARY KEY,delivery_id TEXT NOT NULL REFERENCES cc_deliveries(id),value TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS cc_recovery_checks_invocation ON cc_recovery_checks(invocation_id);
+        CREATE INDEX IF NOT EXISTS cc_hold_rechecks_delivery ON cc_hold_rechecks(delivery_id);
         CREATE TABLE IF NOT EXISTS cc_native_sessions (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES cc_conversations(id), member_id TEXT NOT NULL REFERENCES cc_members(id), sequence INTEGER NOT NULL, value TEXT NOT NULL, UNIQUE(conversation_id,member_id,sequence));
         CREATE TABLE IF NOT EXISTS cc_ordinary_tasks (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES cc_conversations(id), value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS cc_task_handoffs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES cc_ordinary_tasks(id), conversation_id TEXT NOT NULL REFERENCES cc_conversations(id), value TEXT NOT NULL);`);
@@ -187,7 +205,8 @@ export class CollaborationStore {
         id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES cc_conversations(id),
         state TEXT NOT NULL, value TEXT NOT NULL
       ); CREATE INDEX IF NOT EXISTS cc_project_intents_pending ON cc_project_intents(conversation_id,state)`);
-      if (version > 22) throw new AppError(503, '数据库版本较新，当前服务不能安全启动。', 'schema_not_supported');
+      if (version > 23) throw new AppError(503, '数据库版本较新，当前服务不能安全启动。', 'schema_not_supported');
+      migrateContractHistory(this.db);
       this.db.prepare('INSERT OR IGNORE INTO cc_meta VALUES(?,?)').run('configuration_revision', 1);
       this.roomMembers.migrate(version < 14);
       migrateObligations(this.db);
@@ -199,8 +218,8 @@ export class CollaborationStore {
       this.db.exec(`CREATE TABLE IF NOT EXISTS cc_obligation_wait_wakes(
         wait_id TEXT PRIMARY KEY, obligation_id TEXT NOT NULL REFERENCES cc_obligations(id),
         source_id TEXT NOT NULL UNIQUE REFERENCES cc_sources(id), event_key TEXT NOT NULL, value TEXT NOT NULL)`);
-      if (version === 22) return;
-      if (version >= 2) { this.db.exec('UPDATE cc_schema SET version=22'); return; }
+      if (version === 23) return;
+      if (version >= 2) { this.db.exec('UPDATE cc_schema SET version=23'); return; }
       for (const table of ['cc_members', 'cc_accounts', 'cc_conversations']) for (const row of this.rows<{ id: string; revision?: number }>(table)) { row.revision ??= 1; this.put(table, row); }
       for (const row of this.db.prepare('SELECT rowid,value FROM cc_messages').all() as { rowid: number; value: string }[]) {
         const m = JSON.parse(row.value) as ConversationMessage; m.sequence = Number(row.rowid); this.put('cc_messages', m);
@@ -217,7 +236,7 @@ export class CollaborationStore {
         this.db.prepare('INSERT INTO cc_contracts VALUES(?,?,?)').run(c.id, i.id, JSON.stringify(c));
         i.contractId = c.id; this.put('cc_invocations', i);
       }
-      this.db.exec('DELETE FROM cc_schema; INSERT INTO cc_schema VALUES(22)');
+      this.db.exec('DELETE FROM cc_schema; INSERT INTO cc_schema VALUES(23)');
     });
   }
   configurationRevision(): number { return (this.db.prepare('SELECT value FROM cc_meta WHERE key=?').get('configuration_revision') as { value: number }).value; }
@@ -225,11 +244,23 @@ export class CollaborationStore {
   private messageCursor(conversationId: string): number { return Number((this.db.prepare('SELECT COALESCE(MAX(rowid),0) AS n FROM cc_messages WHERE conversation_id=?').get(conversationId) as { n: number }).n); }
   private saveInvocation(i: CollaborationInvocation): void { i.invocationRevision = (i.invocationRevision ?? 0) + 1; this.put('cc_invocations', i); }
   contract(invocationId: string): ExecutionContractSnapshot {
-    const c = this.rows<ExecutionContractSnapshot>('cc_contracts', 'WHERE invocation_id=?', [invocationId])[0];
-    if (!c) throw new AppError(503, '执行缺少冻结契约，不能安全启动。', 'contract_not_supported'); return c;
+    return this.contractHistory.get(invocationId);
   }
+  contractMetadata(invocationId: string) { return this.contractHistory.metadata(invocationId); }
+  chatContracts(conversationId: string, invocationIds: string[]) { return this.contractHistory.chat(conversationId, invocationIds); }
   private makeContract(i: CollaborationInvocation, batch: DispatchBatch, snapshotOrigin: ExecutionContractSnapshot['snapshotOrigin'] = 'admission'): ExecutionContractSnapshot {
-    const detail = this.detail(i.conversationId); const source = detail.sources.find(s => s.id === batch.sourceId)!;
+    // Freezing this execution needs current facts, never earlier executions' frozen copies.
+    const cid = i.conversationId;
+    const bySource = 'WHERE source_id IN (SELECT id FROM cc_sources WHERE conversation_id=?) ORDER BY rowid';
+    const detail = {
+      conversation: this.get<Conversation>('cc_conversations', cid),
+      sources: this.rows<SourceWork>('cc_sources', 'WHERE conversation_id=? ORDER BY sequence', [cid]),
+      deliveries: this.rows<Delivery>('cc_deliveries', bySource, [cid]),
+      consumptions: this.rows<Consumption>('cc_consumptions', bySource, [cid]),
+      responses: this.rows<CollaborationResponse>('cc_responses', 'WHERE conversation_id=? ORDER BY rowid', [cid]),
+      routingDecisions: this.rows<RoutingDecision>('cc_routing', 'WHERE source_id=?', [batch.sourceId]),
+    };
+    const source = detail.sources.find(s => s.id === batch.sourceId)!;
     const roomMember = snapshotOrigin === 'admission' ? i.roomMember : undefined;
     const memberContext = roomMember && source.memberContextPolicy && batch.factorCutoff !== undefined
       ? freezeMemberContext(this, roomMember, source, batch.factorCutoff) : undefined;
@@ -529,9 +560,15 @@ export class CollaborationStore {
     return parseMentions(content, conversation, this.members(), lineStart);
   }
   previewRoute(conversationId: string, content: string): RoutingDecision {
-    checkText(content, 'content'); const detail = this.detail(conversationId);
-    const messages = detail.messages.filter(m => !m.deletedAt && !privateScope(this.visibility.messageScope(m))).map(m => { const decision = detail.routingDecisions?.find(r => r.sourceId === m.sourceId); return { ...m, ...(decision?.reason === 'explicit_mention' ? { explicitTargets: decision.targets } : {}) }; });
-    const routing = resolveRouting({ content, conversation: detail.conversation, members: this.members(), messages, responses: detail.responses, historyCursor: this.messageCursor(conversationId), configurationRevision: this.configurationRevision() });
+    checkText(content, 'content');
+    const conversation = this.get<Conversation>('cc_conversations', conversationId);
+    const decisions = this.rows<RoutingDecision>('cc_routing', 'WHERE source_id IN (SELECT id FROM cc_sources WHERE conversation_id=?)', [conversationId]);
+    const mentions = new Map(decisions.filter(r => r.sourceId && r.reason === 'explicit_mention').map(r => [r.sourceId!, r.targets]));
+    const messages = this.rows<ConversationMessage>('cc_messages', 'WHERE conversation_id=? ORDER BY rowid', [conversationId])
+      .filter(m => !m.deletedAt && !privateScope(this.visibility.messageScope(m)))
+      .map(m => ({ ...m, ...(m.sourceId && mentions.has(m.sourceId) ? { explicitTargets: mentions.get(m.sourceId) } : {}) }));
+    const responses = this.rows<CollaborationResponse>('cc_responses', 'WHERE conversation_id=? ORDER BY rowid', [conversationId]);
+    const routing = resolveRouting({ content, conversation, members: this.members(), messages, responses, historyCursor: this.messageCursor(conversationId), configurationRevision: this.configurationRevision() });
     return { id: hash({ conversationId, content, ...routing }), ...routing };
   }
   validateResponsibilityGuardInput(conversationId: string, input: SendMessage): void {
@@ -747,20 +784,26 @@ export class CollaborationStore {
     }
     this.cooperation.changed(source.conversationId); this.event(source.conversationId, 'source.admitted', { sourceId: source.id, kind: source.kind, targets: source.requestedTargets }); return source;
   }
-  detail(conversationId: string): ConversationDetail {
+  detail(conversationId: string, mode: 'full' | 'chat' = 'full'): ConversationDetail {
     const conversation = this.get<Conversation>('cc_conversations', conversationId);
     const sources = this.rows<SourceWork>('cc_sources', 'WHERE conversation_id=? ORDER BY sequence', [conversationId]);
-    const sourcesIds = new Set(sources.map(s => s.id)); const invocations = this.invocations(conversationId); const invocationIds = new Set(invocations.map(i => i.id));
-    return { conversation, workspaceChangeBlock:this.options.workspaceChangeBlock?.(conversationId), obligations: this.obligations.list(conversationId), projectExports: this.projectExports.list(conversationId), projectIntents: this.projects.pending(conversationId), ...this.cross.detail(conversationId), ...this.actions.detail(conversationId), ...this.memory.detail(conversationId), readCursor: this.visibility.readCursor(conversationId), attachments: this.workbench.attachments(conversationId), ...this.artifacts.detail(conversationId), ...this.cooperation.detail(conversationId), interactions: this.interactions.list(conversationId), messages: this.rows<ConversationMessage>('cc_messages', 'WHERE conversation_id=? ORDER BY rowid', [conversationId]), sources,
-      deliveries: this.rows<Delivery>('cc_deliveries', 'ORDER BY rowid').filter(d => sourcesIds.has(d.sourceId)), batches: this.rows<DispatchBatch>('cc_batches', 'ORDER BY rowid').filter(b => sourcesIds.has(b.sourceId)), invocations,
-      responses: this.rows<CollaborationResponse>('cc_responses', 'WHERE conversation_id=? ORDER BY rowid', [conversationId]), consumptions: this.rows<Consumption>('cc_consumptions', 'ORDER BY rowid').filter(c => sourcesIds.has(c.sourceId)),
-      evidence: this.rows<AcceptanceEvidence>('cc_evidence', 'ORDER BY rowid').filter(e => invocationIds.has(e.invocationId)), events: this.events(0, conversationId),
-      contracts: this.rows<ExecutionContractSnapshot>('cc_contracts').filter(c => invocationIds.has(c.invocationId)),
-      inputManifests: this.rows<InputManifest>('cc_manifests').filter(m => invocationIds.has(m.invocationId)),
-      routingDecisions: this.rows<RoutingDecision>('cc_routing').filter(r => r.sourceId && sourcesIds.has(r.sourceId)),
-      recoveryChecks: this.rows<RecoveryCheck>('cc_recovery_checks').filter(r => invocationIds.has(r.invocationId)),
+    // Restrict large JSON payloads in SQLite, keeping insertion order across interleaved sources and runs.
+    const forSources = 'WHERE source_id IN (SELECT id FROM cc_sources WHERE conversation_id=?) ORDER BY rowid';
+    const forInvocations = 'WHERE invocation_id IN (SELECT id FROM cc_invocations WHERE conversation_id=?) ORDER BY rowid';
+    const forDeliveries = 'WHERE delivery_id IN (SELECT d.id FROM cc_deliveries d JOIN cc_sources s ON s.id=d.source_id WHERE s.conversation_id=?) ORDER BY rowid';
+    return { conversation, workspaceChangeBlock:this.options.workspaceChangeBlock?.(conversationId), obligations: this.obligations.list(conversationId), projectExports: this.projectExports.list(conversationId), projectIntents: this.projects.pending(conversationId), ...this.cross.detail(conversationId), ...this.actions.detail(conversationId), ...this.memory.detail(conversationId), readCursor: this.visibility.readCursor(conversationId), attachments: this.workbench.attachments(conversationId), ...this.artifacts.detail(conversationId), ...this.cooperation.detail(conversationId, mode), interactions: this.interactions.list(conversationId), messages: mode === 'chat' ? [] : this.rows<ConversationMessage>('cc_messages', 'WHERE conversation_id=? ORDER BY rowid', [conversationId]), sources,
+      deliveries: this.rows<Delivery>('cc_deliveries', forSources, [conversationId]),
+      batches: this.rows<DispatchBatch>('cc_batches', forSources, [conversationId]),
+      invocations: this.invocations(conversationId),
+      responses: this.rows<CollaborationResponse>('cc_responses', 'WHERE conversation_id=? ORDER BY rowid', [conversationId]),
+      consumptions: this.rows<Consumption>('cc_consumptions', forSources, [conversationId]),
+      evidence: mode === 'chat' ? [] : this.rows<AcceptanceEvidence>('cc_evidence', forInvocations, [conversationId]), events: mode === 'chat' ? [] : this.events(0, conversationId),
+      contracts: mode === 'chat' ? undefined : this.contractHistory.list(conversationId),
+      inputManifests: mode === 'chat' ? undefined : this.rows<InputManifest>('cc_manifests', forInvocations, [conversationId]),
+      routingDecisions: this.rows<RoutingDecision>('cc_routing', forSources, [conversationId]).filter(r => r.sourceId),
+      recoveryChecks: this.rows<RecoveryCheck>('cc_recovery_checks', forInvocations, [conversationId]),
       nativeSessions: this.nativeSessions(conversationId), tasks: this.tasks.list(conversationId), taskHandoffs: this.tasks.handoffs(conversationId), responsibility: this.tasks.projection(conversationId),
-      holdRechecks: this.rows<HoldRecheck>('cc_hold_rechecks').filter(r => sourcesIds.has(r.sourceId)) };
+      holdRechecks: this.rows<HoldRecheck>('cc_hold_rechecks', forDeliveries, [conversationId]) };
   }
   invocations(conversationId?: string): CollaborationInvocation[] { return this.rows('cc_invocations', conversationId ? 'WHERE conversation_id=? ORDER BY rowid' : 'ORDER BY rowid', conversationId ? [conversationId] : []); }
   invocation(invocationId: string): CollaborationInvocation { return this.get('cc_invocations', invocationId); }
@@ -827,20 +870,28 @@ export class CollaborationStore {
   accountFor(invocationId: string): CollaborationAccount { return JSON.parse((this.db.prepare('SELECT account_snapshot FROM cc_invocations WHERE id=?').get(invocationId) as { account_snapshot: string }).account_snapshot); }
   private saveDelivery(delivery: Delivery): void { this.db.prepare('UPDATE cc_deliveries SET status=?,response_id=?,value=? WHERE id=?').run(delivery.status, delivery.responseId ?? null, JSON.stringify(delivery), delivery.id); }
   private busy(i: CollaborationInvocation): boolean { return !terminal.has(i.status) || i.teardown !== 'confirmed'; }
+  unfinishedInvocations(status?: 'prepared' | 'cancel_requested'): CollaborationInvocation[] {
+    const filter = status ? " AND json_extract(value,'$.status')=?" : '';
+    // Without statistics SQLite can prefer a rowid scan over sorting a handful of open runs.
+    return this.rows('cc_invocations', `INDEXED BY cc_unfinished_invocations WHERE ${unfinishedSql}${filter} ORDER BY rowid`, status ? [status] : []);
+  }
+  private busyMembers(conversationId: string) {
+    const rows = this.db.prepare(`SELECT member_id FROM cc_invocations INDEXED BY cc_occupied_members
+      WHERE conversation_id=? AND ${occupiedSql}`).all(conversationId);
+    return new Set(rows.map(row => String(row.member_id)));
+  }
   projectWriterReady(i: CollaborationInvocation): boolean {
     const current = this.contract(i.id);
     if (!current.projectWork) return true;
     const root = current.workspaceGrant;
     if (!root) return false;
     // The invocation row order is stable across restarts. Unknown teardown keeps its place.
-    const writers = this.db.prepare(`SELECT json_extract(c.value,'$.workspaceGrant') AS grant_json
-      FROM cc_invocations i JOIN cc_contracts c ON c.invocation_id=i.id
-      WHERE i.rowid < (SELECT rowid FROM cc_invocations WHERE id=?) AND json_extract(c.value,'$.projectWork')=1
-      AND (json_extract(i.value,'$.status') NOT IN ('succeeded','failed','interrupted','cancelled')
-           OR json_extract(i.value,'$.teardown') IS NOT 'confirmed')`).all(i.id) as {grant_json: string | null}[];
+    const writers = this.db.prepare(`SELECT id FROM cc_invocations INDEXED BY cc_occupied_members
+      WHERE rowid < (SELECT rowid FROM cc_invocations WHERE id=?) AND ${occupiedSql}`).all(i.id)
+      .map(row => this.contractMetadata(String(row.id))).filter(c => c.projectWork);
     if (this.options.singleProjectVm) return writers.length === 0;
     return !writers.some(row => {
-      const prior: Conversation['workspaceGrant'] = row.grant_json && JSON.parse(row.grant_json);
+      const prior = row.workspaceGrant;
       return !prior || prior.device === root.device && prior.inode === root.inode || prior.path === root.path ||
         prior.path.startsWith(root.path + sep) || root.path.startsWith(prior.path + sep);
     });
@@ -850,10 +901,10 @@ export class CollaborationStore {
     const nested=!!this.emitted;
     try { return this.tx(() => {
       this.tasks.reconcile(); this.obligations.reconcile(); this.cross.sweep(); this.actions.reconcile(); this.artifacts.sweep(); this.interactions.sweep(); this.cooperation.reconcileDeliveries();
-      for (const conversation of this.list().filter(c => !c.deletedAt).reverse()) {
-        const detail = this.detail(conversation.id); const busy = new Set(detail.invocations.filter(i => this.busy(i)).map(i => i.memberId)); const held = new Set<string>();
-        for (const source of this.cooperation.sources(conversation.id)) {
-          if (source.withdrawnAt) continue;
+      const { rooms, deliveries } = this.cooperation.schedulingQueues('admission');
+      for (const { conversation, sources } of rooms) {
+        const busy = this.busyMembers(conversation.id); const held = new Set<string>();
+        for (const source of sources) {
           if (source.bindingState === 'unresolved') {
             if (busy.size || !this.cooperation.resolveUnbound(source)) break;
             // Commit the routed delivery first: a later guard failure must leave a
@@ -861,7 +912,7 @@ export class CollaborationStore {
             if (source.responsibilityGuard) return;
             return this.admitNext();
           }
-          const outstanding = detail.deliveries.filter(d => d.sourceId === source.id && ['pending', 'held'].includes(d.status)); if (!outstanding.length) continue;
+          const outstanding = deliveries.get(source.id)!; if (!outstanding.length) continue;
           const preparation=source.publicStatement && source.expressionPolicy ? this.factors.preparationState(source.id) : undefined;
           if(preparation===0)continue;
           const taskHold = (preparation===-1 ? '成员的私下判断未完成，请重新邀请发言。' : !this.factors.preparationActive(source.id) ? '原发言邀请已撤回。' : undefined) ?? this.visibility.admissionReason(source) ?? this.obligations.admissionReason(source) ?? this.actions.admissionReason(source) ?? this.tasks.admissionReason(source) ?? this.artifacts.admissionReason(source);
@@ -912,7 +963,7 @@ export class CollaborationStore {
             this.cooperation.changed(conversation.id);
             this.tasks.bindAdmission(source, invocation); this.obligations.bindAdmission(source,invocation); this.actions.bind(source, invocation);
             const contract = this.makeContract(invocation, batch); invocation.contractId = contract.id;
-            this.db.prepare('INSERT INTO cc_contracts VALUES(?,?,?)').run(contract.id, invocation.id, JSON.stringify(contract)); this.put('cc_invocations', invocation);
+            this.contractHistory.insert(conversation.id, contract); this.put('cc_invocations', invocation);
             try { this.obligations.seedGuardedRoot(source,invocation); }
             catch (error) { throw new GuardAdmissionFailure(source.id,error); }
             invocations.push(invocation);
@@ -1120,7 +1171,7 @@ export class CollaborationStore {
     this.tx(() => {
       const i = this.invocation(invocationId);
       this.validateSessionEvent(i, event);
-      const frozen=this.contract(i.id);
+      const frozen=this.contractMetadata(i.id);
       if (frozen.roomRuleTurn?.kind === 'player' || frozen.memberContext?.statementSourceId || frozen.memberContext?.mode==='private') {
         const safe = playerEvidence(event);
         if (!safe) return;
@@ -1362,8 +1413,7 @@ export class CollaborationStore {
   }
   recover(): void {
     this.tx(() => {
-      for (const i of this.invocations()) {
-        if (terminal.has(i.status)) continue;
+      for (const i of this.unfinishedInvocations()) {
         // A persisted close domain can already own identity or preparation children,
         // even before the model dispatch boundary. Only an untouched prepared
         // invocation can start after restart; keep the original domain for inspection.

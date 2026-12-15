@@ -93,7 +93,7 @@ test('R5 same RO mode resumes its exact successful history, mode change starts a
 test('R5 a pending historical project source without the new mode remains RW across schema migration',()=>{
  const h=setup();try{h.grant('project-work');const sent=h.submit();assert('source'in sent);const legacy={...sent.source};delete legacy.projectAccessMode;
   h.store.db.prepare('UPDATE cc_sources SET value=? WHERE id=?').run(JSON.stringify(legacy),legacy.id);h.store.db.exec('UPDATE cc_schema SET version=20');
-  const next=new CollaborationStore(h.owner,h.options);assert.equal((next.db.prepare('SELECT version FROM cc_schema').get() as {version:number}).version,22);
+  const next=new CollaborationStore(h.owner,h.options);assert.equal((next.db.prepare('SELECT version FROM cc_schema').get() as {version:number}).version,23);
   assert.equal(next.detail(h.cid).sources[0]!.projectAccessMode,undefined);const run=next.admitNext()!.invocations[0]!;assert.equal(next.contract(run.id).workspaceGrant?.mode,'project-work');assert.equal(next.contract(run.id).projectAccessMode,undefined);
  }finally{h.close();}
 });
@@ -126,7 +126,7 @@ test('R5 migration from 21 preserves original source and configuration bytes; fu
  const h=setup();try{h.grant('read-only');const sent=h.submit();assert('source'in sent);
   const snapshot=()=>['cc_sources','cc_conversations','cc_accounts'].map(table=>h.store.db.prepare('SELECT value FROM '+table+' ORDER BY id').all());
   const before=snapshot();h.store.db.exec('UPDATE cc_schema SET version=21');new CollaborationStore(h.owner,h.options);assert.deepEqual(snapshot(),before);
-  assert.equal((h.store.db.prepare('SELECT version FROM cc_schema').get() as {version:number}).version,22);
-  h.store.db.exec('UPDATE cc_schema SET version=23');assert.throws(()=>new CollaborationStore(h.owner,h.options),/版本较新/);assert.deepEqual(snapshot(),before);
+  assert.equal((h.store.db.prepare('SELECT version FROM cc_schema').get() as {version:number}).version,23);
+  h.store.db.exec('UPDATE cc_schema SET version=24');assert.throws(()=>new CollaborationStore(h.owner,h.options),/版本较新/);assert.deepEqual(snapshot(),before);
  }finally{h.close();}
 });

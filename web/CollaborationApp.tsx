@@ -1,4 +1,5 @@
 import { useComposerMention } from './useComposerMention';
+import { startWorkbenchSync, type RuntimeCheck } from './workbench-sync';
 import { CollaborationRequest, ReplyProcess } from './ReplyProcess';
 import { isRunning as active, progressScope, replyProgress, type ReplyProgress } from './reply-progress';
 import { memberRuntimeDescription } from './member-runtime-description';
@@ -24,6 +25,7 @@ import { executionInputEvidenceLabel } from './execution-input-evidence';
 import { attachmentAccept, DraftFile, imageType, readBase64, SentImage, validateFile, type DraftAttachment } from './ChatAttachments';
 import { HistoryImportDialog } from './HistoryImportDialog';
 import { ConversationList } from './ConversationList';
+import { MessageWindow, type MessageWindowHandle } from './MessageWindow';
 import { WorkspaceIcon } from './WorkspaceIcon';
 import { WorkspaceCollection, WorkspaceButtonIcon, workspaceAttention, type WorkspaceRequest } from './WorkspacePanel';
 import { targetPage, type WorkspacePage, type WorkspaceTarget, type WorkspaceOrigin } from './workspace-state';
@@ -34,7 +36,7 @@ import { KnowledgeIcon } from './KnowledgeUI';
 import { WorkbenchPanel, DefaultConfiguration, type WorkbenchCommand } from './WorkbenchPanel';
 import { CooperationPanel } from './CooperationPanel';
 import { ArtifactPanel } from './ArtifactPanel';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type Dispatch, type SetStateAction } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type Dispatch, type SetStateAction } from 'react';
 import type {
   Carrier, CollaborationAccount, CollaborationBootstrap, CollaborationInvocation,
   Conversation, ConversationDetail, ConversationAttachment, Delivery, HoldRecheck, InputManifest, Member, RecoveryCheck, RecoveryRequest, RoutingDecision, SendMessage,
@@ -86,8 +88,8 @@ function runDisplayStatus(run: CollaborationInvocation, detail?: ConversationDet
   return declined ? 'finished_after_decline' : run.status;
 }
 function Status({ status, warning = false }: { status: string; warning?: boolean }) { return <span className={`cc-status cc-status-${warning ? 'warning' : status}`}><i />{warning ? '待核查' : statusNames[status] ?? status}</span>; }
-async function read<T>(path: string): Promise<T> {
-  const response = await fetch(path, { cache: 'no-store' });
+async function read<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(path, { cache: 'no-store', signal });
   const body = await response.json();
   if (!response.ok) throw new Error(body.error || '读取失败，请稍后重试。');
   return body as T;
@@ -98,7 +100,8 @@ function Modal({ title, children, onClose, wide = false }: { title: string; chil
   return <dialog ref={ref} className={`cc-dialog ${wide ? 'cc-dialog-wide' : ''}`} onCancel={e => { e.preventDefault(); onClose(); }} aria-labelledby="cc-dialog-title"><header><div><span className="cc-eyebrow">工作空间设置</span><h2 id="cc-dialog-title">{title}</h2></div><button className="cc-icon-button" onClick={onClose} aria-label="关闭设置"><Icon name="close" /></button></header>{children}</dialog>;
 }
 
-function Settings({ data, saving, onSaveMember, onSaveAccount, onRefresh, onClose, command }: {
+function Settings({ data, saving, onSaveMember, onSaveAccount, onRefresh, onClose, command, runtimeCheck, onRecheck }: {
+  runtimeCheck: RuntimeCheck; onRecheck: () => void;
   command: WorkbenchCommand;
   data: CollaborationBootstrap; saving: boolean;
   onSaveMember: (member: Member) => Promise<void>; onSaveAccount: (account: CollaborationAccount) => Promise<void>;
@@ -169,7 +172,7 @@ function Settings({ data, saving, onSaveMember, onSaveAccount, onRefresh, onClos
       <label>运行时<select value={carrier} onChange={e => selectCarrier(e.target.value as Carrier)}>{Object.entries(carrierNames).map(([id, label]) => <option value={id} key={id}>{label}</option>)}</select></label>
       <label>账户绑定<select value={binding} onChange={e => { setBinding(e.target.value as typeof binding); setModel(''); setEffort(''); }}><option value="override">成员独立账户</option><option value="follow">跟随运行时默认账户</option></select></label>
       <label>使用账户<select name="accountId" disabled={binding === 'follow'} required value={selectedAccountId} onChange={e => { setMemberAccountId(e.target.value); setModel(''); setEffort(''); }}><option value="" disabled>请选择相应账户</option>{matchingAccounts.map(a => <option value={a.id} key={a.id}>{a.name} · {a.auth === 'api' ? 'API 密钥' : '官方登录'}</option>)}</select></label>
-      {carrier === 'hermes-agent' && !data.runtimes.find(r => r.carrier === carrier)?.available && <p className="cc-note">{data.runtimes.find(r => r.carrier === carrier)?.reason ?? '请先安装 Hermes Agent 0.18.2。'}</p>}
+      {carrier === 'hermes-agent' && runtimeCheck === 'ready' && !data.runtimes.find(r => r.carrier === carrier)?.available && <p className="cc-note">{data.runtimes.find(r => r.carrier === carrier)?.reason ?? '请先安装 Hermes Agent 0.18.2。'}</p>}
       {carrier === 'hermes-agent' && selectedAccount && !selectedAccount.configured && <p className="cc-note">请在服务端配置此账户的密钥环境变量，再刷新模型目录。</p>}
       {!matchingAccounts.length && <p className="cc-note">{carrier === 'hermes-agent' ? 'Hermes 需要 OpenAI 兼容 API 账户，可复用 Codex 的 API 密钥账户。' : '请先在「账户与登录」添加匹配的账户。'}</p>}
       {selectedAccount && <p className="cc-note">{selectedAccount.auth === 'api' ? '使用此账户的 API 密钥启动运行时，不要求本机官方账号登录。' : selectedAccount.codexHome==='project' ? '使用项目专用登录。此成员用于已授权的项目委托，普通聊天请选择其他成员。' : '使用本机官方 CLI 登录。'}</p>}
@@ -183,8 +186,10 @@ function Settings({ data, saving, onSaveMember, onSaveAccount, onRefresh, onClos
       <h3>运行账户 <span>{data.accounts.length}</span></h3>
       {data.accounts.map(a => <button key={a.id} className={`cc-settings-item ${editAccount?.id === a.id ? 'selected' : ''}`} onClick={() => { setEditAccount(a); setProvider(a.provider); setAuth(a.auth); setError(''); }}><span className="cc-account-icon">{a.auth === 'cli' ? '⌘' : '↗'}</span><span><strong>{a.name}</strong><small>{a.codexHome==='project' ? '项目委托专用 · 独立登录' : a.auth === 'cli' ? '使用本机官方 CLI 身份' : a.configured ? 'API 密钥环境变量已配置' : 'API 密钥环境变量未配置'}</small></span></button>)}
       <button className="cc-text-button" onClick={newAccount}><Icon name="plus" size={15} />添加账户</button>
-      <DefaultConfiguration data={data} command={command} refresh={onRefresh} /><div className="cc-runtime-list"><div className="cc-section-title"><h3>本机运行时</h3><button className="cc-icon-button" onClick={() => { void onRefresh().catch(e => setError(e.message)); }} aria-label="重新检测运行时"><Icon name="refresh" size={15} /></button></div>
-        {data.runtimes.map(r => <div key={r.carrier}><strong>{carrierNames[r.carrier]}</strong><small>{r.version ?? (r.installed ? '已安装' : '未检测到')}</small><p>{r.authentication === 'cli' ? `官方登录模式：${r.available ? '可用' : '未就绪'}。API 认证是否可用取决于所选账户和实际调用。` : r.reason || (r.available ? '协议适配器可用，密钥与模型在调用时验证。' : '当前不可用')}</p>{r.authentication === 'cli' && r.reason && <p>{r.reason}</p>}<span className="cc-proof-level">{r.carrier === 'hermes-agent' && r.available ? '平台工具 · 本轮表单 · 使用会话历史' : r.verified === 'live_tested' ? '真实接入已验证' : r.verified === 'protocol_tested' ? '协议测试通过 · 尚待真实验收' : '尚待真实验收'}</span></div>)}
+      <DefaultConfiguration data={data} command={command} refresh={onRefresh} /><div className="cc-runtime-list"><div className="cc-section-title"><h3>本机运行时</h3><button type="button" className={runtimeCheck === 'failed' ? 'cc-text-button' : 'cc-icon-button'} aria-disabled={runtimeCheck === 'pending'} onClick={onRecheck} aria-label="重新检测运行时" title="重新检测运行时">{runtimeCheck === 'failed' ? '重新检测运行时' : <Icon name="refresh" size={15} />}</button></div>
+        {runtimeCheck === 'pending' && <p className="cc-note" role="status">正在检测本机运行时，你可以继续使用会话。</p>}
+        {runtimeCheck === 'failed' && <p className="cc-note" role="alert">暂时无法确认运行时状态，请重新检测。</p>}
+        {runtimeCheck === 'ready' && data.runtimes.map(r => <div key={r.carrier}><strong>{carrierNames[r.carrier]}</strong><small>{r.version ?? (r.installed ? '已安装' : '未检测到')}</small><p>{r.authentication === 'cli' ? `官方登录模式：${r.available ? '可用' : '未就绪'}。API 认证是否可用取决于所选账户和实际调用。` : r.reason || (r.available ? '协议适配器可用，密钥与模型在调用时验证。' : '当前不可用')}</p>{r.authentication === 'cli' && r.reason && <p>{r.reason}</p>}<span className="cc-proof-level">{r.carrier === 'hermes-agent' && r.available ? '平台工具 · 本轮表单 · 使用会话历史' : r.verified === 'live_tested' ? '真实接入已验证' : r.verified === 'protocol_tested' ? '协议测试通过 · 尚待真实验收' : '尚待真实验收'}</span></div>)}
       </div>
     </section><form key={`${editAccount?.id ?? 'new-account'}-${formRevision}`} onSubmit={saveAccount} className="cc-settings-form">
       <h3>{editAccount ? '编辑账户' : '添加运行账户'}</h3>
@@ -458,12 +463,16 @@ export default function CollaborationApp() {
   const selectedRef = useRef<string | undefined>(undefined);
   const selectionMade = useRef(false);
   const csrf = useRef('');
-  const cursor = useRef(0);
+  const sync = useRef<ReturnType<typeof startWorkbenchSync> | undefined>(undefined);
+  const [runtimeCheck, setRuntimeCheck] = useState<RuntimeCheck>('pending');
+  const [syncError, setSyncError] = useState('');
   const requestVersion = useRef(0);
   const mounted = useRef(true);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const log = useRef<HTMLDivElement>(null);
+  const messageWindow = useRef<MessageWindowHandle>(null);
   const atBottom = useRef(true);
+  const focusRevision = useRef(0);
   type PendingMessage = FrozenComposerMessage;
   type SendNotice={kind:'unconfirmed'|'refresh_failed'|'send_failed';draftId:string;pending:PendingMessage;response:unknown;message:string};
   const [sendNotices,setSendNotices]=useState<Record<string,SendNotice>>({});
@@ -472,11 +481,85 @@ export default function CollaborationApp() {
   const pendingMessages = useRef(new Map<string | undefined, PendingMessage>());
   const pendingOperations = useRef(new Map<string, RecoveryRequest | { requestId: string; expectedDeliveryRevision: number; expectedSourceRevision: number }>());
 
+  const windowStart = useRef<number | undefined>(undefined);
+  const paging = useRef<{ room:string; target?:string; anchor?:HTMLElement; top?:number; focus:boolean; from?:number; origin:Element|null } | undefined>(undefined);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [audit, setAudit] = useState<ConversationDetail>();
+  const [auditError, setAuditError] = useState('');
+  // Only the opened workbench needs full input manifests and audit records.
+  useEffect(() => {
+    setAuditError('');
+    if (!workspaceOpen || !selected || detail?.conversation.id !== selected) {
+      setAudit(undefined);
+      return;
+    }
+    const request = new AbortController();
+    void read<ConversationDetail>(`${API}/conversations/${encodeURIComponent(selected)}`, request.signal)
+      .then(result => { if (!request.signal.aborted) setAudit(result); })
+      .catch(error => { if (!request.signal.aborted) { setAudit(undefined); setAuditError(error.message); } });
+    return () => request.abort();
+  }, [workspaceOpen, selected, detail]);
+  const chatWindow = useRef<ConversationDetail | undefined>(undefined);
+  const detailRead = useRef<AbortController | undefined>(undefined);
+  const retryDetail = useRef(false);
   const loadDetail = useCallback(async (id: string) => {
     const version = ++requestVersion.current;
-    const value = await read<ConversationDetail>(`${API}/conversations/${encodeURIComponent(id)}`);
-    if (mounted.current && selectedRef.current === id && version === requestVersion.current) setDetail(value);
+    sync.current?.cancelProgress();
+    detailRead.current?.abort();
+    const request = detailRead.current = new AbortController();
+    const current = () => mounted.current && !request.signal.aborted && selectedRef.current === id && version === requestVersion.current;
+    retryDetail.current = false;
+    try {
+      const params = new URLSearchParams();
+      const from = paging.current?.from ?? windowStart.current;
+      if (from) params.set('from',String(from));
+      if (paging.current?.target) params.set('anchor',paging.current.target);
+      const value = await read<ConversationDetail>(`${API}/conversations/${encodeURIComponent(id)}/chat${params.size ? '?' + params : ''}`, request.signal);
+      if (current()) {
+        if (paging.current) windowStart.current = value.chatPage?.from;
+        chatWindow.current = value;
+        setDetail(value);
+      }
+    } catch (cause) {
+      if (current()) {
+        if (paging.current) {
+          paging.current = undefined;
+          setLoadingEarlier(false);
+        } else retryDetail.current = true;
+        throw cause;
+      }
+    } finally {
+      if (detailRead.current === request) detailRead.current = undefined;
+    }
   }, []);
+  function loadEarlier(target?: string) {
+    if (!selected || !detail || paging.current || (!target && !detail.chatPage?.nextFrom)) return;
+    const pane = log.current;
+    const anchor = pane && Array.from(pane.querySelectorAll<HTMLElement>('article[id]')).find(item =>
+      item.getBoundingClientRect().bottom > pane.getBoundingClientRect().top);
+    const focus = document.activeElement?.classList.contains('cc-load-earlier') ?? false;
+    atBottom.current = false;
+    if (!target && anchor) messageWindow.current?.retain(anchor);
+    paging.current = {room:selected,target,anchor:anchor ?? undefined,focus,origin:document.activeElement,
+      top:anchor && pane ? anchor.getBoundingClientRect().top-pane.getBoundingClientRect().top : undefined,
+      from:target ? undefined : detail.chatPage?.nextFrom};
+    setLoadingEarlier(true);
+    setError('');
+    void loadDetail(selected).catch(e => setError(e.message));
+  }
+  useLayoutEffect(() => {
+    const pending = paging.current;
+    if (!pending || !detail || detail.conversation.id !== pending.room) return;
+    paging.current = undefined;
+    setLoadingEarlier(false);
+    const {target,anchor,top,focus} = pending;
+    if (target) {
+      messageWindow.current?.reveal(target, canRestoreObligationFocus(pending.origin, document.activeElement, document.body, true));
+    } else if (anchor?.isConnected && log.current && top !== undefined) {
+      log.current.scrollTop += anchor.getBoundingClientRect().top - log.current.getBoundingClientRect().top - top;
+      if (focus && canRestoreObligationFocus(pending.origin,document.activeElement,document.body)) anchor.focus({preventScroll:true});
+    }
+  }, [detail]);
   const currentDraft = useRef<ComposerDraft>({ draftId:draftId.current,draft, attachments, privateTo, replyTo,responsibilityGuard });
   currentDraft.current = { draftId:draftId.current,draft, attachments, privateTo, replyTo,responsibilityGuard,supplement };
   function captureComposer():ComposerDraft {
@@ -526,6 +609,14 @@ export default function CollaborationApp() {
     const previous = {...currentDraft.current,...(textarea.current&&{selection:{start:textarea.current.selectionStart,end:textarea.current.selectionEnd,direction:textarea.current.selectionDirection}})};
     if (previous.draft || previous.attachments.length || previous.replyTo || previous.privateTo.length || previous.responsibilityGuard || previous.supplement) savedDrafts.current.set(selectedRef.current, previous);
     else savedDrafts.current.delete(selectedRef.current);
+    sync.current?.cancelProgress();
+    chatWindow.current = undefined;
+    detailRead.current?.abort();
+    retryDetail.current = false;
+    windowStart.current = undefined;
+    paging.current = undefined;
+    setLoadingEarlier(false);
+    setAudit(undefined);
     selectedRef.current = id; selectionMade.current = true; requestVersion.current++;
     setFolderDialog(undefined); setFolderApplying(false); setWorkspaceOpen(false); setConversationSettings(false); setLibrary(false); setLibraryTarget(undefined); setSelected(id); setDetail(undefined); setSidebar(false); setError(''); setOperationResult('');
     atBottom.current = true;
@@ -537,42 +628,36 @@ export default function CollaborationApp() {
     requestAnimationFrame(()=>{if(selectedRef.current===id && draftId.current===next.draftId && next.selection)
       textarea.current?.setSelectionRange(next.selection.start,next.selection.end,next.selection.direction);});
     if(saved)savedDrafts.current.delete(id);
-    if (id) void loadDetail(id).catch(e => setError(e.message));
+    setSyncError('');
+    if (id) void loadDetail(id).catch(e => setSyncError(e.message));
   }, [loadDetail]);
-  const refresh = useCallback(async () => {
-    const value = await read<CollaborationBootstrap>(`${API}/collaboration/bootstrap`);
-    if (!mounted.current) return;
-    csrf.current = value.csrfToken; setData(value);
-    if (!selectionMade.current && value.conversations.find(c => !c.archivedAt && !c.deletedAt)) choose(value.conversations.find(c => !c.archivedAt && !c.deletedAt)!.id);
-    else if (selectedRef.current) await loadDetail(selectedRef.current);
-  }, [choose, loadDetail]);
+  const refresh = useCallback(async () => { await sync.current?.refresh(); }, []);
   useEffect(() => {
-    mounted.current = true; let disposed = false; let source: EventSource | undefined;
-    let debounce: ReturnType<typeof setTimeout> | undefined;
-    const connect = () => {
-      if (disposed || source) return;
-      source = new EventSource(`${API}/collaboration/events?after=${cursor.current}`);
-      source.onopen = () => { setOnline(true); sync(); };
-      source.onerror = () => setOnline(false);
-      source.addEventListener('collaboration-event', (event: MessageEvent<string>) => {
-        const id = Number(event.lastEventId); if (!Number.isSafeInteger(id) || id <= cursor.current) return;
-        cursor.current = id;
-        debounce ??= setTimeout(() => { debounce = undefined; sync(); }, 160);
-      });
+    mounted.current = true;
+    const session = sync.current = startWorkbenchSync({
+      read, online: setOnline, runtimeCheck: setRuntimeCheck, error: setSyncError,
+      selection: () => selectedRef.current, retryDetail: () => retryDetail.current,
+      chat() {
+        if (!chatWindow.current || detailRead.current || paging.current) return;
+        return { detail: chatWindow.current, replace(next) {
+          chatWindow.current = next;
+          setDetail(next);
+        } };
+      },
+      snapshot(value) { csrf.current = value.csrfToken; setData(value); },
+      async reload(value) {
+        const first = !selectionMade.current && value.conversations.find(c => !c.archivedAt && !c.deletedAt);
+        if (first) choose(first.id);
+        else if (selectedRef.current) await loadDetail(selectedRef.current);
+      },
+    });
+    return () => {
+      mounted.current = false;
+      session.dispose();
+      sync.current = undefined;
+      detailRead.current?.abort();
     };
-    let loading = false, again = false;
-    const sync = () => {
-      if (disposed) return;
-      if (loading) { again = true; return; }
-      loading = true;
-      void refresh().then(connect).catch(e => { if (!disposed) { setOnline(false); setError(e.message); } })
-        .finally(() => { loading = false; if (again) { again = false; sync(); } });
-    };
-    sync();
-    // A persisted snapshot also recovers missed events and a restarted service's CSRF token.
-    const poll = setInterval(sync, 5000);
-    return () => { disposed = true; mounted.current = false; source?.close(); if (debounce) clearTimeout(debounce); clearInterval(poll); };
-  }, [refresh]);
+  }, [choose, loadDetail]);
   useEffect(() => { if (atBottom.current && log.current) log.current.scrollTop = log.current.scrollHeight; }, [detail]);
   useEffect(() => {
     const content = composerRoutingContent(currentDraft.current);
@@ -692,7 +777,7 @@ export default function CollaborationApp() {
     }
     const snapshot:ComposerSnapshot={draftId:draftId.current,draft:supplementContent(current),attachmentIds:attachments.map(row=>row.id),
       privateTo:[...privateTo],replyTo:current.supplement?.replyTo ?? replyTo,responsibilityGuard};
-    const frozenAttachments=[...attachments],origin=document.activeElement;
+    const frozenAttachments=[...attachments],origin=document.activeElement, sendFocus=focusRevision.current;
     let id=selectedRef.current;
     const priorNotice=id?sendNoticesRef.current[id]:undefined;
     if(priorNotice?.kind==='unconfirmed'&&sameComposerMessage(priorNotice.pending,snapshot))return;
@@ -748,7 +833,7 @@ export default function CollaborationApp() {
     } finally {
       busyComposer.current=false;setSending(false);
       requestAnimationFrame(()=>{
-        if(selectedRef.current===id&&(draftId.current===snapshot.draftId||draftId.current===clearedDraftId)&&canRestoreObligationFocus(origin,document.activeElement,document.body,true))textarea.current?.focus({preventScroll:true});
+        if(focusRevision.current===sendFocus&&selectedRef.current===id&&(draftId.current===snapshot.draftId||draftId.current===clearedDraftId)&&canRestoreObligationFocus(origin,document.activeElement,document.body,true))textarea.current?.focus({preventScroll:true});
       });
     }
   }
@@ -844,6 +929,20 @@ export default function CollaborationApp() {
   const currentPreview = routePreview && routePreview.conversationId === selected && routePreview.content === composerRoutingContent(currentDraft.current) ? routePreview : undefined;
   const running = detail?.invocations.filter(active) ?? [];
   const waiting = detail?.deliveries.filter(d => d.status === 'pending' || d.status === 'held') ?? [];
+  // Expiring grants and approvals must also disappear while the stream is idle.
+  const [expiryTick, tickExpiry] = useState(0);
+  const now = Date.now();
+  let nextExpiry = Infinity;
+  for (const item of [...detail?.interactions ?? [], ...detail?.projectExports ?? [], ...detail?.crossGrants ?? []]) {
+    if (item.state !== 'pending' && item.state !== 'ready' && item.state !== 'active') continue;
+    const at = Date.parse(item.expiresAt);
+    if (at > now) nextExpiry = Math.min(nextExpiry, at);
+  }
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = setTimeout(() => tickExpiry(n => n + 1), Math.min(2_147_483_647, Math.max(0, nextExpiry - Date.now() + 1)));
+    return () => clearTimeout(timer);
+  }, [nextExpiry, expiryTick]);
   const pendingExports = new Set(detail?.projectExports?.filter(e=>['pending','ready'].includes(e.state) && Date.parse(e.expiresAt)>Date.now()).map(e=>e.invocationId));
   const pendingDownload = detail?.interactions?.find(i => isNpmDownload(i) && i.state === 'pending' && Date.parse(i.expiresAt) > Date.now() && running.some(r => r.id === i.invocationId && r.status === 'running'));
   const pendingApproval = detail?.interactions?.find(i => i.kind === 'approval' && i.state === 'pending' && Date.parse(i.expiresAt) > Date.now() && running.some(run => run.id === i.invocationId && run.status === 'running'));
@@ -856,20 +955,28 @@ export default function CollaborationApp() {
   }
   const waitingForExport = running.some(run => pendingExports.has(run.id));
   const processChoices = useRef(new Map<string,boolean>());
-  const byRun = useMemo(() => {
-    const progress = new Map<string, ReplyProgress>();
-    if (!detail || detail.conversation.id !== selected) return progress;
+  const evidenceByRun = useMemo(() => {
     const index = new Map<string, ConversationDetail['evidence']>();
-    for (const event of detail.evidence) {
+    for (const event of detail?.evidence ?? []) {
       const rows = index.get(event.invocationId);
       if (rows) rows.push(event); else index.set(event.invocationId,[event]);
     }
-    for (const run of detail.invocations) {
-      const scope = progressScope(detail,run);
-      if (scope) progress.set(run.id,replyProgress(run,index.get(run.id) ?? [],scope));
-    }
-    return progress;
-  }, [detail, selected]);
+    return index;
+  }, [detail]);
+  const byRun = useMemo(() => {
+    const runs = new Map(detail?.invocations.map(run => [run.id, run]));
+    const progress = new Map<string, ReplyProgress | undefined>();
+    // Only visible rows, active runs and open receipts need to interpret their evidence.
+    return { get(id: string) {
+      if (!detail || detail.conversation.id !== selected) return;
+      if (!progress.has(id)) {
+        const run = runs.get(id);
+        const scope = run && progressScope(detail, run);
+        progress.set(id, run && scope ? replyProgress(run, evidenceByRun.get(id) ?? [], scope) : undefined);
+      }
+      return progress.get(id);
+    } };
+  }, [detail, selected, evidenceByRun]);
   function processFor(run?: CollaborationInvocation) {
     const progress = run && byRun.get(run.id);
     return run && progress ? <ReplyProcess run={run} progress={progress} preference={processChoices.current.get(run.id)}
@@ -885,7 +992,7 @@ export default function CollaborationApp() {
     !detail.messages.some(m => m.responseId === response.id)) ?? [];
   const conversationTitle = detail?.conversation.title ?? (selected ? '正在读取会话…' : '新的协作');
   const filtered = data?.conversations.filter(c => c.title.toLowerCase().includes(query.toLowerCase()) && Boolean(c.deletedAt) === showDeleted && (showDeleted || Boolean(c.archivedAt) === showArchived)).sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || Number(!!b.favorite) - Number(!!a.favorite) || b.updatedAt.localeCompare(a.updatedAt)) ?? [];
-  const unread = detail?.messages.filter(m => (m.sequence ?? 0) > (detail.readCursor?.sequence ?? 0)).length ?? 0;
+  const unread = detail?.chatPage?.unread ?? detail?.messages.filter(m => (m.sequence ?? 0) > (detail.readCursor?.sequence ?? 0)).length ?? 0;
   const memoryPending = detail ? pendingMemories((detail.memories ?? []).filter(e => e.scope === 'conversation' && e.conversationId === detail.conversation.id), detail.memoryVersions ?? []).length : 0;
   function openWorkspace(page?: WorkspacePage, targetId?: string) {
     if (selected && page && page !== 'home') setWorkspaceRequest({ sequence: ++workspaceSequence.current, target: page === 'activity' && targetId ? { kind: 'invocation', conversationId: selected, invocationId: targetId } : { kind: 'tool', conversationId: selected, tool: page }, pendingMemory: targetId === 'pending-memory' });
@@ -898,14 +1005,17 @@ export default function CollaborationApp() {
   useEffect(() => setRecord(undefined), [selected]);
   function openObject(target: WorkspaceTarget, origin?: WorkspaceOrigin) { setWorkspaceRequest({ sequence: ++workspaceSequence.current, target, origin }); setWorkspaceOpen(true); }
   function revealMessage(id: string) {
+    if (detail?.chatPage && !detail.messages.some(m => m.id === id)) {
+      setWorkspaceOpen(false); loadEarlier(id); return;
+    }
     if (!detail?.messages.some(m => m.id === id && !m.deletedAt)) { setError('来源消息已移除或不再可见。'); return; }
-    closeWorkspace(); atBottom.current = false;
-    requestAnimationFrame(() => { const message = document.getElementById(`message-${id}`); message?.scrollIntoView({ block: 'center' }); message?.focus({ preventScroll: true }); });
+    setWorkspaceOpen(false); atBottom.current = false;
+    messageWindow.current?.reveal(id);
   }
   function closeWorkspace() { setWorkspaceOpen(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.cc-workspace-toggle')?.focus()); }
   function openLibrary(versionId?: string) { setLibraryTarget(versionId); setLibrary(true); setSidebar(false); }
   function mention(member: Member) { setDraft(value => `${value}${value && !/\s$/.test(value) ? ' ' : ''}@${member.name} `); textarea.current?.focus(); }
-  return <div className="cc-shell">
+  return <div className="cc-shell" onFocusCapture={()=>{focusRevision.current++;}}>
     {detail && record && recordRun && <ReplyExecutionRecord key={recordRun.id} detail={detail} run={recordRun}
       onClose={() => setRecord(undefined)} onAudit={() => {
         setRecord(undefined);
@@ -916,18 +1026,21 @@ export default function CollaborationApp() {
     {narrow && sidebar && <button className="cc-mobile-scrim" onClick={() => toggleNav(false)} aria-label="关闭会话列表" />}
     <aside id="cc-sessions" hidden={!sidebarVisible} inert={!sidebarVisible} onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); toggleNav(false); } }} className={`cc-sidebar ${sidebar ? 'cc-open' : ''}`}><div className="cc-nav-head"><a className="cc-brand" href="/" aria-label="协作工坊首页"><span className="cc-brand-mark"><i /><i /><i /></span><span>HydraOcto</span></a><button ref={foldNav} className="cc-nav-control" aria-controls="cc-sessions" aria-expanded={sidebarVisible} aria-label="收起会话列表" onClick={() => toggleNav(false)}><i aria-hidden="true" />收起</button></div><button className="cc-new-button" onClick={() => choose()}><Icon name="plus" size={17} />新的协作<span>＋</span></button><button ref={importTrigger} className="cc-import-entry" disabled={!data || sending} onClick={()=>setImporting(true)}>导入本机会话</button><button className={`cc-library-nav ${library ? 'selected' : ''}`} onClick={() => openLibrary()} aria-current={library ? 'page' : undefined}><KnowledgeIcon name="book" />记忆库<span>长期共识</span></button><div className="cc-sidebar-heading"><span>会话</span><span>{data?.conversations.length ?? 0}</span></div><label className="cc-search"><span className="cc-visually-hidden">搜索会话</span><input value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索会话…" /></label><div className="cc-list-filters"><button className="cc-archive-filter" aria-pressed={showArchived && !showDeleted} onClick={() => { setShowDeleted(false); setShowArchived(!showArchived); }}>{showArchived ? '返回进行中的会话' : '查看归档会话'}</button><button className="cc-archive-filter" aria-pressed={showDeleted} onClick={() => { setShowArchived(false); setShowDeleted(!showDeleted); }}>{showDeleted ? '返回会话列表' : '回收站'}</button></div><ConversationList rows={filtered} selected={library ? undefined : selected} disabled={false} query={query} choose={choose} command={command} refresh={refresh} date={date} /><div className="cc-sidebar-bottom"><button onClick={() => setSettings(true)} disabled={!data}><Icon name="settings" />成员与运行时<Icon name="chevron" size={13} /></button><div className="cc-local-status"><span className={online ? 'connected' : ''} />{online ? '本地服务已连接' : data ? '快照同步中' : '正在连接本地服务'}<small>v{data?.version.split('-')[0] ?? '0.5.0'}</small></div></div></aside>
     <main className="cc-main"><header className="cc-topbar">{!sidebarVisible && <button ref={restoreNav} className="cc-nav-control cc-mobile-menu" onClick={() => toggleNav(true)} aria-label="打开会话列表" aria-expanded={false} aria-controls="cc-sessions"><i aria-hidden="true" />会话列表</button>}<div className="cc-conversation-heading"><span>工作空间 <span>/</span> {!library && detail?.conversation.workspaceGrant?.mode === 'project-work' ? detail.conversation.workspaceGrant.path.split(/[\\/]/).filter(Boolean).at(-1) : '持续协作'}</span><div className="cc-conversation-title-row"><h1>{library ? '记忆库' : conversationTitle}</h1>{!library && unread > 0 && <span className="cc-conversation-unread">{unread} 条未读</span>}</div></div><div className={`cc-topbar-actions ${library ? 'cc-page-hidden' : ''}`}><span className="cc-topbar-members">{availableMembers.slice(0, 4).map(m => <span key={m.id} title={m.name}><Avatar member={m} small /></span>)}</span>{detail && <button className={`cc-workspace-toggle ${workspaceOpen ? 'selected' : ''}`} onClick={() => workspaceOpen ? closeWorkspace() : openWorkspace()} aria-label="工作台" aria-expanded={workspaceOpen} aria-controls="cc-workspace"><WorkspaceButtonIcon /><span>工作台</span>{workspaceAttention(detail).length > 0 && <b aria-label="待处理事项">{workspaceAttention(detail).length}</b>}</button>}</div></header>
-      {error && <div className="cc-error-banner" role="alert"><span>{error}</span><button className="cc-icon-button" onClick={() => setError('')} aria-label="关闭提示"><Icon name="close" size={15} /></button></div>}
+      {(error || syncError) && <div className="cc-error-banner" role="alert"><span>{error || syncError}</span><button className="cc-icon-button" onClick={() => error ? setError('') : setSyncError('')} aria-label="关闭提示"><Icon name="close" size={15} /></button></div>}
       {operationResult && <div className="cc-result-banner" role="status"><span>{operationResult}</span><button className="cc-icon-button" onClick={() => setOperationResult('')} aria-label="关闭操作结果"><Icon name="close" size={15} /></button></div>}
       <div className={`cc-main-content ${library ? 'cc-page-hidden' : ''}`}><div className="cc-chat-column">{memoryPending > 0 && <button className="cc-memory-notice" onClick={() => openWorkspace('knowledge', 'pending-memory')}><KnowledgeIcon name="book" /><span>有 {memoryPending} 条记忆待确认</span><span>查看 <Icon name="chevron" size={13} /></span></button>}<div className="cc-chat-scroll" ref={log} onScroll={() => { const element = log.current; if (element) atBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80; }}>
-        {!detail?.messages.length && !missingMessages.length && !detail?.projectIntents?.length ? <div className="cc-welcome"><div className="cc-welcome-symbol"><span>⌘</span><i /><span>✳</span></div><span className="cc-eyebrow">一个会话，持续推进</span><h2>把下一件事，<br />一起做好。</h2><p>说出你的目标，成员会在这里开展协作。<br />随时补充想法，或用 @ 邀请另一位成员。</p><div className="cc-welcome-members">{availableMembers.map(m => <button key={m.id} onClick={() => mention(m)} title={`在消息中提及 ${m.name}`}><Avatar member={m} small /><span>{m.name}<small>{carrierNames[m.carrier]}</small></span><Icon name="plus" size={12} /></button>)}</div><p className="cc-welcome-note">连接真实运行时 · 对话与执行记录保存在本机</p></div> : <div className="cc-message-list" aria-label="会话消息">{detail?.messages.map(message => {
+        {!detail?.messages.length && !missingMessages.length && !detail?.projectIntents?.length ? <div className="cc-welcome"><div className="cc-welcome-symbol"><span>⌘</span><i /><span>✳</span></div><span className="cc-eyebrow">一个会话，持续推进</span><h2>把下一件事，<br />一起做好。</h2><p>说出你的目标，成员会在这里开展协作。<br />随时补充想法，或用 @ 邀请另一位成员。</p><div className="cc-welcome-members">{availableMembers.map(m => <button key={m.id} onClick={() => mention(m)} title={`在消息中提及 ${m.name}`}><Avatar member={m} small /><span>{m.name}<small>{carrierNames[m.carrier]}</small></span><Icon name="plus" size={12} /></button>)}</div><p className="cc-welcome-note">连接真实运行时 · 对话与执行记录保存在本机</p></div> : <div className="cc-message-list" aria-label="会话消息">
+          {!!detail?.chatPage?.nextFrom && <button type="button" className="cc-load-earlier" aria-busy={loadingEarlier}
+            aria-disabled={loadingEarlier} onClick={()=>loadEarlier()}>{loadingEarlier?'正在加载…':'加载更早的消息'}</button>}
+          {detail && <MessageWindow key={detail.conversation.id} ref={messageWindow} pane={log} messages={detail.messages} live={running} onReference={revealMessage}>{message => {
           const member = members.find(m => m.id === message.memberId); const run = message.responseId ? detail.invocations.find(i => i.responseId === message.responseId) : undefined;
           const source = detail.sources.find(s => s.id === message.sourceId);
-          const prose = message.author==='member' && message.content ? <AgentMarkdown body={message.content} events={detail.evidence} invocationId={run?.id} raw={sourceMessage === message.id} /> : message.content;
+          const prose = message.author==='member' && message.content ? <AgentMarkdown body={message.content} events={run && evidenceByRun.get(run.id)} invocationId={run?.id} raw={sourceMessage === message.id} /> : message.content;
           const guidance = message.author === 'user' && source?.projectWork
             ? detail.deliveries.find(d => d.sourceId === source.id && d.continuation?.projectGuidance) : undefined;
-          return <article className={`cc-message cc-message-${message.author}`} id={`message-${message.id}`} tabIndex={-1} key={message.id}><Avatar member={member} user={message.author === 'user'} /><div className="cc-message-content"><div className="cc-message-meta"><strong>{message.importedOrigin ? (message.author==='user'?'用户':'助手') : message.author === 'user' ? '你' : message.author === 'system' ? '协作记录' : member?.name ?? '成员'}</strong><time>{date(message.importedOrigin?.timestamp ?? message.createdAt)}</time>{message.importedOrigin && <span className="cc-message-tag">{message.importedOrigin.carrier==='claude-cli'?'Claude Code':'Codex'} 历史</span>}{source?.kind === 'a2a' && <span className="cc-message-tag">{source.projectRepair ? '退回修订' : source.projectReview?.retestOfRepairInvocationId ? '发起复验' : source.projectReview ? '发起项目评审' : '协作请求'}</span>}</div>{message.replyTo && <a className="cc-reply-reference" href={`#message-${message.replyTo}`}>引用：{detail.messages.find(m => m.id === message.replyTo)?.content.slice(0, 100) || '原消息附件'}</a>}{processFor(run)}<div className="cc-prose">{(source?.kind==='a2a' && prose ? <CollaborationRequest body={message.content} recipients={source.requestedTargets.map(id=>members.find(m=>m.id===id)?.name ?? '成员').join('、')}>{prose}</CollaborationRequest> : prose) || (message.attachmentIds?.length ? '已发送附件' : run && pendingApproval?.invocationId === run.id ? '等待你确认以下操作。' : run && pendingExports.has(run.id) ? '等待你确认文件导出。' : run && active(run) ? '正在执行，等待输出…' : '暂无正文')}</div>{message.attachmentIds?.map(id => { const a = detail.attachments?.find(a => a.id === id); if (a?.mediaType.startsWith('image/')) return <SentImage key={id} attachment={a} />; return <button className="cc-attachment" key={id} onClick={() => { void read<{ content: string; attachment: ConversationAttachment }>(`/api/conversations/${detail.conversation.id}/attachments/${id}`).then(({ content, attachment }) => { const blob = new Blob([content], { type: 'text/plain;charset=utf-8' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = attachment.name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }).catch(e => setError(e.message)); }}>{a?.name ?? id} · {a?.bytes} B</button>; })}{run && <NativeProjectActivity showOperations={false} command={command} refresh={refresh} detail={detail} run={run} cancelling={cancelling === run.id} stop={cancel} />}{run && <ReplyRecordButton detail={detail} run={run} onOpen={() => setRecord({room:detail.conversation.id, runId:run.id, messageId:message.id})} />}{source?.taskRef && <button className="cc-reply-button" onClick={() => openObject({ kind: 'task', conversationId: detail.conversation.id, taskId: source.taskRef!.taskId }, { kind: 'message', messageId: message.id })}>打开相关任务</button>}{run && (detail.artifactVersions ?? []).filter(v => v.origin.actor.kind === 'agent' && v.origin.actor.invocationId === run.id).map(v => <button className="cc-reply-button" key={v.id} onClick={() => openObject({ kind: 'artifact', conversationId: detail.conversation.id, artifactId: v.artifactId, versionId: v.id }, { kind: 'message', messageId: message.id })}>{detail.artifacts?.find(a => a.id === v.artifactId)?.name ?? '产物'} · v{v.number}</button>)}<button className="cc-reply-button" disabled={sending || (!!detail.conversation.archivedAt || !!detail.conversation.deletedAt)} onClick={() => quoteMessage(message)}>引用回复</button><MessageActions raw={sourceMessage === message.id} toggleRaw={message.author === 'member' && message.content ? () => setSourceMessage(id => id === message.id ? undefined : message.id) : undefined} key={message.id} conversations={data?.conversations} message={message} detail={detail} members={members} command={command} refresh={refresh} choose={choose} />{message.author==='user'&&source&&<GuardPendingReceipt source={source} detail={detail} members={members} onQueue={()=>openObject({kind:'tool',tool:'cooperation',conversationId:detail.conversation.id},{kind:'message',messageId:message.id})}/>}
+          return <article className={`cc-message cc-message-${message.author}`} id={`message-${message.id}`} tabIndex={-1} key={message.id}><Avatar member={member} user={message.author === 'user'} /><div className="cc-message-content"><div className="cc-message-meta"><strong>{message.importedOrigin ? (message.author==='user'?'用户':'助手') : message.author === 'user' ? '你' : message.author === 'system' ? '协作记录' : member?.name ?? '成员'}</strong><time>{date(message.importedOrigin?.timestamp ?? message.createdAt)}</time>{message.importedOrigin && <span className="cc-message-tag">{message.importedOrigin.carrier==='claude-cli'?'Claude Code':'Codex'} 历史</span>}{source?.kind === 'a2a' && <span className="cc-message-tag">{source.projectRepair ? '退回修订' : source.projectReview?.retestOfRepairInvocationId ? '发起复验' : source.projectReview ? '发起项目评审' : '协作请求'}</span>}</div>{message.replyTo && <a className="cc-reply-reference" href={`#message-${message.replyTo}`} onClick={e=>{e.preventDefault();revealMessage(message.replyTo!);}}>引用：{detail.messages.find(m => m.id === message.replyTo)?.content.slice(0, 100) || '查看原消息'}</a>}{processFor(run)}<div className="cc-prose">{(source?.kind==='a2a' && prose ? <CollaborationRequest body={message.content} recipients={source.requestedTargets.map(id=>members.find(m=>m.id===id)?.name ?? '成员').join('、')}>{prose}</CollaborationRequest> : prose) || (message.attachmentIds?.length ? '已发送附件' : run && pendingApproval?.invocationId === run.id ? '等待你确认以下操作。' : run && pendingExports.has(run.id) ? '等待你确认文件导出。' : run && active(run) ? '正在执行，等待输出…' : '暂无正文')}</div>{message.attachmentIds?.map(id => { const a = detail.attachments?.find(a => a.id === id); if (a?.mediaType.startsWith('image/')) return <SentImage key={id} attachment={a} />; return <button className="cc-attachment" key={id} onClick={() => { void read<{ content: string; attachment: ConversationAttachment }>(`/api/conversations/${detail.conversation.id}/attachments/${id}`).then(({ content, attachment }) => { const blob = new Blob([content], { type: 'text/plain;charset=utf-8' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = attachment.name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }).catch(e => setError(e.message)); }}>{a?.name ?? id} · {a?.bytes} B</button>; })}{run && <NativeProjectActivity showOperations={false} command={command} refresh={refresh} detail={detail} run={run} cancelling={cancelling === run.id} stop={cancel} />}{run && <ReplyRecordButton detail={detail} run={run} onOpen={() => setRecord({room:detail.conversation.id, runId:run.id, messageId:message.id})} />}{source?.taskRef && <button className="cc-reply-button" onClick={() => openObject({ kind: 'task', conversationId: detail.conversation.id, taskId: source.taskRef!.taskId }, { kind: 'message', messageId: message.id })}>打开相关任务</button>}{run && (detail.artifactVersions ?? []).filter(v => v.origin.actor.kind === 'agent' && v.origin.actor.invocationId === run.id).map(v => <button className="cc-reply-button" key={v.id} onClick={() => openObject({ kind: 'artifact', conversationId: detail.conversation.id, artifactId: v.artifactId, versionId: v.id }, { kind: 'message', messageId: message.id })}>{detail.artifacts?.find(a => a.id === v.artifactId)?.name ?? '产物'} · v{v.number}</button>)}<button className="cc-reply-button" disabled={sending || (!!detail.conversation.archivedAt || !!detail.conversation.deletedAt)} onClick={() => quoteMessage(message)}>引用回复</button><MessageActions raw={sourceMessage === message.id} toggleRaw={message.author === 'member' && message.content ? () => setSourceMessage(id => id === message.id ? undefined : message.id) : undefined} key={message.id} conversations={data?.conversations} message={message} detail={detail} members={members} command={command} refresh={refresh} choose={choose} />{message.author==='user'&&source&&<GuardPendingReceipt source={source} detail={detail} members={members} onQueue={()=>openObject({kind:'tool',tool:'cooperation',conversationId:detail.conversation.id},{kind:'message',messageId:message.id})}/>}
         {message.author==='user' && source && <ResponsibilityActionList actions={(detail.responsibilityActions??[]).filter(action=>action.policy==='exact-action-v1' && !action.rootId && action.sourceId===source.id && action.conversationId===detail.conversation.id)} detail={detail} members={members} onMessage={revealMessage}/>}{message.author==='user' && source && detail.obligations?.filter(o=>!o.parentId && o.originSourceId===source.id).map(o=><ObligationReceipt progress={byRun} drafts={obligationDrafts.current} onMessage={revealMessage} onSupplement={beginSupplement} supplementDisabled={sending} key={o.id} item={o} rows={detail.obligations??[]} members={members} detail={detail} command={command} refresh={refresh} />)}{guidance ? <ProjectGuidanceReceipt detail={detail} delivery={guidance} command={command} refresh={refresh} /> : source?.requestedTargets.length ? <div className="cc-message-route"><Icon name="arrow" size={12} />{source.requestedTargets.map(id => members.find(m => m.id === id)?.name ?? id).join('、')}</div> : null}</div></article>;
-        })}{missingMessages.map(response => { const member = members.find(m => m.id === response.memberId); const run = detail?.invocations.find(i => i.id === response.invocationId); const body = response.content || (run && byRun.get(run.id)?.preview); return <article className="cc-message cc-message-member" key={response.id}><Avatar member={member} /><div className="cc-message-content"><div className="cc-message-meta"><strong>{member?.name ?? '成员'}</strong><time>{date(response.createdAt)}</time>{!run && <Status status={response.status} />}</div>{processFor(run)}<div className={`cc-prose ${!body ? 'cc-prose-pending' : ''}`}>{body ? <AgentMarkdown body={body} events={detail?.evidence} invocationId={run?.id} /> : run?.error || (response.status === 'prepared' ? '已分配输入，准备启动。' : pendingApproval?.invocationId === response.invocationId ? '等待你确认以下操作。' : pendingExports.has(response.invocationId) ? '等待你确认文件导出。' : (run && active(run)) ? '正在执行，等待输出…' : '本次执行没有输出正文。')}</div>{detail && run && <NativeProjectActivity showOperations={false} command={command} refresh={refresh} detail={detail} run={run} cancelling={cancelling === run.id} stop={cancel} />}{detail && run && <ReplyRecordButton detail={detail} run={run} onOpen={() => setRecord({room:detail.conversation.id, runId:run.id})} />}</div></article>; })}
+        }}</MessageWindow>}{missingMessages.map(response => { const member = members.find(m => m.id === response.memberId); const run = detail?.invocations.find(i => i.id === response.invocationId); const body = response.content || (run && byRun.get(run.id)?.preview); return <article className="cc-message cc-message-member" key={response.id}><Avatar member={member} /><div className="cc-message-content"><div className="cc-message-meta"><strong>{member?.name ?? '成员'}</strong><time>{date(response.createdAt)}</time>{!run && <Status status={response.status} />}</div>{processFor(run)}<div className={`cc-prose ${!body ? 'cc-prose-pending' : ''}`}>{body ? <AgentMarkdown body={body} events={run && evidenceByRun.get(run.id)} invocationId={run?.id} /> : run?.error || (response.status === 'prepared' ? '已分配输入，准备启动。' : pendingApproval?.invocationId === response.invocationId ? '等待你确认以下操作。' : pendingExports.has(response.invocationId) ? '等待你确认文件导出。' : (run && active(run)) ? '正在执行，等待输出…' : '本次执行没有输出正文。')}</div>{detail && run && <NativeProjectActivity showOperations={false} command={command} refresh={refresh} detail={detail} run={run} cancelling={cancelling === run.id} stop={cancel} />}{detail && run && <ReplyRecordButton detail={detail} run={run} onOpen={() => setRecord({room:detail.conversation.id, runId:run.id})} />}</div></article>; })}
           {detail && data && detail.projectIntents?.map(intent => <WorkbenchPanel key={intent.id} detail={detail} data={data} intent={intent} command={command} refresh={refresh} visible={!library && !settings && !importing && !sidebar} onResolved={() => { if (selectedRef.current === detail.conversation.id) textarea.current?.focus({preventScroll:true}); }} />)}
         </div>}
       </div><div className="cc-composer-wrap">{(running.length > 0 || waiting.length > 0) && <div className="cc-live-summary"><span className={running.length ? 'cc-pulse' : ''} /><strong>{pendingApproval ? '成员等待你确认项目操作' : pendingDownload ? '测试依赖等待下载授权' : waitingForExport ? '有文件等待导出授权' : running.length ? runningLabel : '消息等待投递'}</strong>{waiting.length > 0 && <small>{waiting.length} 项待投递</small>}<button onClick={pendingInteraction ? showPendingInteraction : () => openWorkspace('activity')}>{pendingInteraction ? '查看请求' : '查看动态'} <Icon name="chevron" size={12} /></button></div>}<ComposerDirectory data={data} detail={detail} selected={selected} buttonRef={folderButton} disabled={sending || (selected ? !detail || !!detail.conversation.archivedAt || !!detail.conversation.deletedAt : !eligibleMembers.length)} command={command} refresh={refresh} onActivity={() => openWorkspace('activity')} onService={() => openWorkspace('preview')} onChoose={choice => void configureFolder(choice)} onMembers={openRoster} memberCount={selected ? availableMembers.length : draftIds.length}><PrivateComposer key={selected ?? 'new-room'} members={availableMembers} selected={privateTo} set={setPrivateTo} disabled={sending || !!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt} /></ComposerDirectory>{sendNotice&&<div className="cc-send-notice" role="status" data-guard-send-state={sendNotice.kind}><span>{sendNotice.message}{sendNotice.kind==='send_failed'?' 原草稿已保留，可再次发送。':''}</span>{sendNotice.kind!=='send_failed'&&selected&&<button type="button" data-guard-send-refresh disabled={confirmingSend===selected} onClick={()=>void confirmSend(selected,sendNotice)}>刷新确认状态</button>}</div>}<form className="cc-composer" onSubmit={event => { event.preventDefault(); void send(); }}>{supplement && <div className="cc-composer-reference cc-supplement-reference" data-supplement-root={supplement.rootId}><span><strong>补充给 {supplement.ownerName}</strong><small>补充事实或资料，由负责人判断下一步。</small></span><button type="button" disabled={sending} onClick={cancelSupplement}>取消补充</button></div>}{!supplement && replyTo && <div className="cc-composer-reference">引用：{detail?.messages.find(m => m.id === replyTo)?.content.slice(0, 100) || '原消息附件'}<button type="button" disabled={sending} onClick={() => setReplyTo(undefined)}>取消引用</button></div>}{attachments.map(a => <DraftFile key={a.id} attachment={a} disabled={sending} remove={() => { setAttachments(old => old.filter(x => x.id !== a.id)); textarea.current?.focus(); }} />)}<label htmlFor="cc-message-input" className="cc-visually-hidden">发送消息</label><textarea id="cc-message-input" ref={textarea} rows={1} maxLength={20000} value={draft} disabled={!!detail?.conversation.archivedAt || !!detail?.conversation.deletedAt} aria-autocomplete="list" aria-controls={picker.range ? 'cc-mention-list' : undefined}
@@ -965,7 +1078,8 @@ export default function CollaborationApp() {
           : currentPreview?.error ? <span className="cc-preview-note">{currentPreview.error}</span>
           : <span>{selected ? '@ 可指定接收成员' : defaultMember ? `新会话默认由 ${defaultMember.name} 接收，@ 可指定成员` : '先在设置中启用协作成员'}</span>}
       </div><div className="cc-composer-footnote cc-visually-hidden"><span>{detail?.conversation.importedFor && detail.conversation.memberIds.length===1 ? '本会话的历史和本次回复仅你与导入成员可见' : '直接输入即可，无需选择消息类型'}</span><span>可粘贴图片 · 图片 ≤5 MiB · 文本 ≤32 KiB</span></div></div></div>
-        <WorkspaceCollection detail={detail} selected={selected} open={workspaceOpen} library={library} conversations={data?.conversations ?? []} members={members} request={workspaceRequest} onClose={closeWorkspace} onMessage={revealMessage} renderView={({ detail, target, active: viewActive, memoryFocus, openTarget, revealMessage: locateMessage }) => {
+        {workspaceOpen && auditError && <p role="alert">{auditError} <button type="button" onClick={()=>void refresh().catch(e=>setError(e.message))}>重新加载工作台</button></p>}
+        <WorkspaceCollection detail={workspaceOpen && audit?.conversation.id === selected && audit ? audit : detail} selected={selected} open={workspaceOpen} library={library} conversations={data?.conversations ?? []} members={members} request={workspaceRequest} onClose={closeWorkspace} onMessage={revealMessage} renderView={({ detail, target, active: viewActive, memoryFocus, openTarget, revealMessage: locateMessage }) => {
           const page = targetPage(target), common = { detail, members, command, refresh };
           if (target.kind === 'memory') return <MemorySection scope="conversation" memories={(detail.memories ?? []).filter(e => e.id === target.entryId)} versions={(detail.memoryVersions ?? []).filter(v => v.id === target.versionId && v.entryId === target.entryId)} conversations={[detail.conversation]} members={members} command={command} refresh={refresh} initialConversationId={detail.conversation.id} targetVersion={target.versionId} visible={viewActive} compact />;
           if (target.kind === 'message') { const message = detail.messages.find(m => m.id === target.messageId); return message && <section className="cc-workspace-document"><small>{message.memberId ? members.find(m => m.id === message.memberId)?.name ?? message.memberId : message.author === 'user' ? '你' : '协作记录'} · {date(message.createdAt)}</small><pre>{message.content}</pre><button onClick={() => locateMessage(message.id)}>定位原消息</button></section>; }
@@ -980,6 +1094,6 @@ export default function CollaborationApp() {
             {page === 'activity' && <ExecutionPanel command={command} refresh={refresh} detail={detail} members={members} visible={viewActive} focusInvocationId={target.kind === 'invocation' ? target.invocationId : undefined} cancelling={cancelling} operating={operating} notices={notices} onCancel={id => { void cancel(id); }} onReconcile={run => { void reconcile(run); }} onRecheck={delivery => { void recheck(delivery); }} />}
           </>;
         }} />
-      </div>{library && <MemoryLibrary members={members} command={command} refresh={refresh} initialConversationId={selected} eventCursor={data?.eventCursor ?? 0} targetVersion={libraryTarget} choose={choose} onBack={() => setLibrary(false)} />}</main>{folderDialog && detail && data && folderDialog.conversationId === detail.conversation.id && <Modal title="确认工作目录" onClose={closeFolder}><p className="cc-note">仅对当前会话生效。草稿与附件保留，确认后用于后续执行。</p><WorkbenchPanel key={folderDialog.choice.id} choice={folderDialog.choice} detail={detail} data={data} command={command} refresh={refresh} visible onApplied={() => { setFolderApplying(false); setFolderDialog(undefined); requestAnimationFrame(() => folderButton.current?.focus({preventScroll:true})); }} onBusy={setFolderApplying} /></Modal>}{conversationSettings && roster && <ConversationSettings conversation={roster} members={members} onSave={saveConversation} onClose={closeRoster} />}{settings && data && <Settings data={data} command={command} saving={saving} onSaveMember={saveMember} onSaveAccount={saveAccount} onRefresh={refresh} onClose={() => setSettings(false)} />}
+      </div>{library && <MemoryLibrary members={members} command={command} refresh={refresh} initialConversationId={selected} eventCursor={data?.eventCursor ?? 0} targetVersion={libraryTarget} choose={choose} onBack={() => setLibrary(false)} />}</main>{folderDialog && detail && data && folderDialog.conversationId === detail.conversation.id && <Modal title="确认工作目录" onClose={closeFolder}><p className="cc-note">仅对当前会话生效。草稿与附件保留，确认后用于后续执行。</p><WorkbenchPanel key={folderDialog.choice.id} choice={folderDialog.choice} detail={detail} data={data} command={command} refresh={refresh} visible onApplied={() => { setFolderApplying(false); setFolderDialog(undefined); requestAnimationFrame(() => folderButton.current?.focus({preventScroll:true})); }} onBusy={setFolderApplying} /></Modal>}{conversationSettings && roster && <ConversationSettings conversation={roster} members={members} onSave={saveConversation} onClose={closeRoster} />}{settings && data && <Settings data={data} runtimeCheck={runtimeCheck} onRecheck={() => sync.current?.recheck()} command={command} saving={saving} onSaveMember={saveMember} onSaveAccount={saveAccount} onRefresh={refresh} onClose={() => setSettings(false)} />}
   </div>;
 }

@@ -1,5 +1,5 @@
 import type { CollaborationInvocation } from '../shared/collaboration';
-import { useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { elapsed, isRunning, timeOfDay, type ReplyProgress } from './reply-progress';
 
 export function closeDisclosure(event: KeyboardEvent<HTMLDetailsElement>) {
@@ -18,6 +18,16 @@ export function CollaborationRequest({body, recipients, children}: {body:string;
     <summary><strong>委托给 {recipients} · 查看全文</strong><span>{preview}</span></summary>
     {children}
   </details>;
+}
+
+// An idle SSE stream need not refresh the room to keep this clock moving.
+function Elapsed({ since }: { since: string }) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => tick(n => n + 1), 5000);
+    return () => clearInterval(timer);
+  }, []);
+  return <>{elapsed(since)}</>;
 }
 
 export function ReplyProcess({run, progress, preference, onChange}: {
@@ -39,7 +49,7 @@ export function ReplyProcess({run, progress, preference, onChange}: {
       <strong>{failed ? problem?.label ?? '执行未完成' : recent.label}</strong>
       {visibleSummary && <span className="cc-activity-excerpt">{visibleSummary}</span>}
       <small>最近活动 {timeOfDay(recent.time)}{failed && recent.label!==problem?.label && ' · '+recent.label}
-        {active && ' · '+(lastProgress ? '距上次进展 ' : '已等待 ')+elapsed(lastProgress ?? run.createdAt)}</small>
+        {active && <> · {lastProgress ? '距上次进展 ' : '已等待 '}<Elapsed since={lastProgress ?? run.createdAt} /></>}</small>
       {hint && <span>下一步 · {hint}</span>}
     </div>}
     {rows.length > 0 && <details className="cc-reply-process" open={open} onKeyDown={e=>{

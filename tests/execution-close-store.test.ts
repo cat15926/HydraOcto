@@ -280,7 +280,7 @@ test('wrong grant, wrong lane, altered owner receipt and post-fence ownership do
   }finally{await h.close();}
 });
 
-for(const prior of [18,19,20,21])test(`schema ${prior} migrates to 22 without rewriting old work or upgrading its close policy`,async()=>{
+for(const prior of [18,19,20,21,22])test(`schema ${prior} migrates to 23 without rewriting old work or upgrading its close policy`,async()=>{
   const dir=await mkdtemp(join(tmpdir(),'r4-migrate-')),path=join(dir,'synthetic.sqlite'),h=fixture(path,false);
   try {
     const tables=['cc_accounts','cc_members','cc_conversations','cc_sources','cc_deliveries','cc_invocations','cc_responses','cc_contracts','cc_messages'];
@@ -289,7 +289,7 @@ for(const prior of [18,19,20,21])test(`schema ${prior} migrates to 22 without re
     if(prior<21)h.owner.db.exec('DROP TABLE cc_execution_managed_job_receipts; DROP TABLE cc_execution_close_receipts; DROP TABLE cc_execution_close_events; DROP TABLE cc_execution_closes');
     h.owner.db.exec(`UPDATE cc_schema SET version=${prior}`);
     h.owner.close();h.owner=new Store(path);h.store=new CollaborationStore(h.owner,{workspace:tmpdir()});
-    assert.equal(h.owner.db.prepare('SELECT version FROM cc_schema').get()!.version,22);assert.deepEqual(rows(),before);
+    assert.equal(h.owner.db.prepare('SELECT version FROM cc_schema').get()!.version,23);assert.deepEqual(rows(),before);
     for(const table of ['cc_execution_closes','cc_execution_close_events','cc_execution_close_receipts','cc_execution_managed_job_receipts'])assert.equal(h.owner.db.prepare(`SELECT COUNT(*) n FROM ${table}`).get()!.n,0);
     assert.equal(h.store.contract(h.id).executionClosePolicy,undefined);assert.throws(()=>h.store.openExecutionClose(h.id,h.identity),conflict);
     const child=h.store.admitSource({conversationId:h.room.id,kind:'a2a',content:'仍沿旧规则',requestedTargets:['claude'],parentInvocationId:h.id,authorMemberId:'codex',depth:1,executionClosePolicy:'drain-v1'});
@@ -300,8 +300,8 @@ for(const prior of [18,19,20,21])test(`schema ${prior} migrates to 22 without re
 
 test('a newer schema is rejected transactionally before this program can run its older close policy',()=>{
   const h=fixture(':memory:',false);try {
-    h.owner.db.exec('UPDATE cc_schema SET version=23');const before=h.store.invocation(h.id);
+    h.owner.db.exec('UPDATE cc_schema SET version=24');const before=h.store.invocation(h.id);
     assert.throws(()=>new CollaborationStore(h.owner,{workspace:tmpdir()}),(e:unknown)=>e instanceof AppError&&e.code==='schema_not_supported');
-    assert.equal(h.owner.db.prepare('SELECT version FROM cc_schema').get()!.version,23);assert.deepEqual(h.store.invocation(h.id),before);
+    assert.equal(h.owner.db.prepare('SELECT version FROM cc_schema').get()!.version,24);assert.deepEqual(h.store.invocation(h.id),before);
   }finally{h.owner.close();}
 });

@@ -64,7 +64,7 @@ export class VisibilityService {
   messageScope(m: ConversationMessage): MessageVisibility | undefined {
     if (m.visibility) return m.visibility;
     if (m.sourceId) return this.data.get<SourceWork>('cc_sources', m.sourceId).visibility;
-    if (m.responseId) { const r = this.store.response(m.responseId); return this.store.contract(r.invocationId).visibility; }
+    if (m.responseId) { const r = this.store.response(m.responseId); return this.store.contractMetadata(r.invocationId).visibility; }
     return undefined;
   }
   visible(m: ConversationMessage, memberId?: string, executionScope?: string): boolean {
@@ -77,7 +77,7 @@ export class VisibilityService {
     return this.messages(cid).filter(m => this.visible(m, memberId, executionScope));
   }
   primary(invocationId: string) {
-    const c = this.store.contract(invocationId), i = this.store.invocation(invocationId);
+    const c = this.store.contractMetadata(invocationId), i = this.store.invocation(invocationId);
     return this.data.get<SourceWork>('cc_sources', c.primarySourceId ?? this.store.response(i.responseId).inputSourceIds[0]!);
   }
   sameScope(invocationId: string, s: SourceWork) { return !s.crossRef && !s.actionRef && !this.primary(invocationId).actionRef && scopeKey(this.store.contract(invocationId).visibility) === scopeKey(s.visibility) && !s.excerptRefs?.length; }
@@ -167,7 +167,7 @@ export class VisibilityService {
       try { content += '\n' + this.resolveRefs(m.excerptConversationId ?? m.conversationId, m.excerptRefs, includeOrigin); }
       catch { content += '\n[选段来源已失效，不再提供缓存正文]'; }
     }
-    const replyTo = m.replyTo && this.messages(m.conversationId).some(x => x.id === m.replyTo && !x.deletedAt) ? m.replyTo : undefined;
+    const replyTo = m.replyTo && this.store.db.prepare("SELECT 1 FROM cc_messages WHERE id=? AND conversation_id=? AND json_extract(value,'$.deletedAt') IS NULL").get(m.replyTo,m.conversationId) ? m.replyTo : undefined;
     return { ...m, replyTo, content, visibility: this.messageScope(m) };
   }
   scopedMessage(m: ConversationMessage): ConversationMessage {
@@ -178,7 +178,7 @@ export class VisibilityService {
   }
   private restrictedStatement(message:ConversationMessage){
     return privateScope(this.messageScope(message)) && !!message.responseId &&
-      !!this.store.contract(this.store.response(message.responseId).invocationId).memberContext?.statementSourceId;
+      !!this.store.contractMetadata(this.store.response(message.responseId).invocationId).memberContext?.statementSourceId;
   }
   publicHistory(cid:string) {
     return this.readable(cid).filter(message => {

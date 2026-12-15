@@ -38,6 +38,7 @@ export function protectProjectLogin(path:string, mode:WorkspaceGrant['mode']) {
 
 /** Human workbench commands share the collaboration transaction and never change historical snapshots. */
 export class WorkbenchService {
+  observationsRevision = 0;
   private probes = new Map<string, string>();
   constructor(readonly store: CollaborationStore) {}
   private get data() { return this.store.artifacts; }
@@ -345,14 +346,19 @@ export class WorkbenchService {
     return this.port.tx(() => {
       if (this.probes.get(account.id) !== ticket || this.account(account.id).revision !== account.revision) conflict('账户或探测请求已变化，旧结果已丢弃。');
       this.store.db.prepare('INSERT INTO cc_account_observations VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(account.id, JSON.stringify(observation));
+      this.observationsRevision++;
       return observation;
     });
   }
   observations(): AccountObservation[] {
     const saved = (this.store.db.prepare('SELECT value FROM cc_account_observations').all() as { value: string }[]).map(r => JSON.parse(r.value) as AccountObservation);
+    const latest = this.store.db.prepare(`SELECT value FROM cc_invocations
+      WHERE json_extract(account_snapshot,'$.id') = ? AND coalesce(json_extract(account_snapshot,'$.revision'),1) = ?
+      ORDER BY rowid DESC LIMIT 1`);
     return this.store.accounts().filter(a => !a.deletedAt).map(a => {
       const o: AccountObservation = saved.find(o => o.accountId === a.id && o.accountRevision === (a.revision ?? 1)) ?? { accountId: a.id, accountRevision: a.revision ?? 1, checkedAt: '', installed: a.provider === 'openai' || a.provider === 'anthropic', configured: a.auth === 'cli' || !!(a.apiKeyEnv && process.env[a.apiKeyEnv]?.trim()), connection: 'unknown', identity: { state: 'unknown' }, models: [], catalogSource: 'unavailable', quota: { state: 'unknown' }, reason: '尚未探测此账户版本。' };
-      const run = this.store.invocations().filter(i => { const account = this.store.accountFor(i.id); return account.id === o.accountId && (account.revision ?? 1) === o.accountRevision; }).at(-1);
+      const row = latest.get(o.accountId, o.accountRevision) as {value:string} | undefined;
+      const run = row && JSON.parse(row.value) as import('../../shared/collaboration.js').CollaborationInvocation | undefined;
       return { ...o, ...(run ? { latestInvocation: { id: run.id, status: run.status, at: run.finishedAt ?? run.startedAt ?? run.createdAt, accountRevision: o.accountRevision } } : {}) };
     });
   }

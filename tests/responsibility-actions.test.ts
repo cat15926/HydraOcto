@@ -227,7 +227,7 @@ test('R2 legacy schema 18 migration creates only empty ledger tables and preserv
     f.owner.db.exec('DROP TABLE cc_responsibility_action_attempts; DROP TABLE cc_responsibility_actions; UPDATE cc_schema SET version=18');
     const before=snapshot(f.owner);delete before.cc_schema;f.owner.close();
     reopened=new Store(path);const store=new CollaborationStore(reopened,{atomicFollowup:true});
-    assert.equal(reopened.db.prepare('SELECT version FROM cc_schema').get()!.version,22);
+    assert.equal(reopened.db.prepare('SELECT version FROM cc_schema').get()!.version,23);
     const after=snapshot(reopened);assert.deepEqual(after.cc_responsibility_actions,[]);assert.deepEqual(after.cc_responsibility_action_attempts,[]);
     delete after.cc_schema;delete after.cc_responsibility_actions;delete after.cc_responsibility_action_attempts;assert.deepEqual(after,before);
     assert.equal(store.contract(f.id).actionCustodyPolicy,undefined);assert.equal(store.obligations.list(f.cid)[0]!.actionCustodyPolicy,undefined);

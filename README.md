@@ -30,7 +30,9 @@ HydraOcto 是一个本地多 Agent 持续协作平台。「多头」指各有专
 
 阶段 E 已通过独立业务验收并发布到本机。直接发起委托后，展开原消息的「成员负责」可查看接手人、等待条件和最终交付；多人会话可在「新的协作 → 成员」选择参与者。支持多人意见与异议核查、资料改版后的局部返工、跨房选段及撤权，以及一次性外部操作授权和按原编号查账。外部事务本轮使用隔离预约账本验证。十场景逐次结果与限制见[实施进度](docs/implementation-progress.md#hydraocto-collaboration-progress)。
 
-当前本机运行 **0.35.0**，本地服务版本为 `0.35.0-adaptive-progress`，数据库 schema 为 22。第28节协作优化已独立签收并发布。已交付 N0–N9 的协作能力、N10-A 本机 CLI 会话导入和 N10-B Hermes 成员接入，涵盖持续协作内核、Codex/Claude Code 接入、冻结输入与执行核查、原生会话延续、可选任务交接、产物审批与评审、来源调度和多人征询、日常工作台与成员账户、私聊与历史分支、记忆治理及词法检索，以及跨会话授权、专用责任和条件等待。[正式规则](docs/implementation-guide.md) · [实施进度](docs/implementation-progress.md)
+当前本机运行 **0.37.0**，本地服务版本为 `0.37.0-conversation-p2`，数据库 schema 为 23。[第29节会话启动与历史加载优化](docs/implementation-guide.md#conversation-performance) P0 至 P2 已通过独立验收并发布。从左栏选择会话即可查看最近 50 条消息及未结事项。在消息顶部选择「加载更早的消息」可向前浏览，点击引用可跳到原消息。长会话按阅读位置渲染，运行中的普通文字回复增量更新。新执行的大型历史快照按会话去重，旧记录保持原样。退回旧版本前须先[离线导出兼容库](docs/implementation-guide.md#conversation-p2)。
+
+已交付 N0–N9 的协作能力、N10-A 本机 CLI 会话导入和 N10-B Hermes 成员接入，涵盖持续协作内核、Codex/Claude Code 接入、冻结输入与执行核查、原生会话延续、可选任务交接、产物审批与评审、来源调度和多人征询、日常工作台与成员账户、私聊与历史分支、记忆治理及词法检索，以及跨会话授权、专用责任和条件等待。[正式规则](docs/implementation-guide.md) · [实施进度](docs/implementation-progress.md)
 
 本机已持久设置 `COLLAB_ATOMIC_FOLLOWUP=1`，对新来源启用原子协作/等待入口；其他部署缺省或 `0` 保留旧准入，已有来源沿用原冻结契约。已知缺口包括迟处置后的报告恢复、部分判据及续办行为、两轮只读查询的完整证据；本轮签收范围及既有问题见实施进度。
 

@@ -8,6 +8,13 @@ import { stringField } from './artifacts.js';
 import type { CollaborationStore } from './store.js';
 
 const conflict = (message: string): never => { throw new AppError(409, message, 'cooperation_conflict'); };
+// An unresolved source has no delivery yet, but still fences later work.
+export const unresolvedSourceSql = "json_extract(value,'$.bindingState')='unresolved' AND json_extract(value,'$.withdrawnAt') IS NULL";
+const outstandingSql = "status IN ('pending','held')";
+function queuedSourceIds(status: string) {
+  return `SELECT source_id FROM cc_deliveries WHERE ${status}
+          UNION ALL SELECT id FROM cc_sources WHERE ${unresolvedSourceSql}`;
+}
 export function compareSources(a: SourceWork, b: SourceWork): number {
   return Number(a.position === undefined) - Number(b.position === undefined) || (a.position ?? 0) - (b.position ?? 0) || Number(b.priority === 'urgent') - Number(a.priority === 'urgent') || (a.enqueuedAt ?? a.createdAt).localeCompare(b.enqueuedAt ?? b.createdAt) || a.id.localeCompare(b.id);
 }
@@ -21,11 +28,49 @@ export class CooperationService {
   private get port() { return this.data.port; }
   private source(id: string) { return this.data.get<SourceWork>('cc_sources', id); }
   private delivery(id: string) { return this.data.get<Delivery>('cc_deliveries', id); }
+  private sourceDeliveries(sourceId: string): Delivery[] {
+    return this.store.db.prepare('SELECT value FROM cc_deliveries WHERE source_id=? ORDER BY rowid')
+      .all(sourceId).map(row => JSON.parse(String(row.value)));
+  }
   private saveDelivery(d: Delivery) { this.store.db.prepare('UPDATE cc_deliveries SET status=?,response_id=?,value=? WHERE id=?').run(d.status, d.responseId ?? null, JSON.stringify(d), d.id); }
   private putSource(s: SourceWork) { this.store.db.prepare('UPDATE cc_sources SET value=? WHERE id=?').run(JSON.stringify(s), s.id); }
   revision(cid: string): number { return (this.store.db.prepare('SELECT revision FROM cc_queue_versions WHERE conversation_id=?').get(cid) as { revision: number } | undefined)?.revision ?? 0; }
   changed(cid: string) { this.store.db.prepare('INSERT INTO cc_queue_versions VALUES(?,1) ON CONFLICT(conversation_id) DO UPDATE SET revision=revision+1').run(cid); }
   sources(cid: string) { return this.data.rows<SourceWork>('cc_sources', cid).sort(compareSources); }
+  /** Read both sides inside the caller's write transaction.
+   * Append checks newer rooms first, while admission gives older rooms priority.
+   * Within a source, delivery insertion order determines the first eligible sibling. */
+  schedulingQueues(mode: 'admission' | 'append') {
+    const status = mode === 'admission' ? outstandingSql : "status='pending'";
+    const rooms = new Map<string, { conversation: Conversation; sources: SourceWork[] }>();
+    const deliveries = new Map<string, Delivery[]>();
+    const candidates = this.store.db.prepare(`SELECT c.id, c.value AS room, s.value AS source
+      FROM cc_sources s JOIN cc_conversations c ON c.id=s.conversation_id
+      WHERE s.id IN (${queuedSourceIds(status)})
+      ORDER BY c.rowid ${mode === 'admission' ? 'ASC' : 'DESC'}, s.rowid`).all();
+    for (const row of candidates) {
+      const source = JSON.parse(String(row.source)) as SourceWork;
+      if (source.withdrawnAt) continue;
+      const cid = String(row.id);
+      let room = rooms.get(cid);
+      if (!room) {
+        const conversation = JSON.parse(String(row.room)) as Conversation;
+        if (mode === 'admission' && conversation.deletedAt) continue;
+        room = { conversation, sources: [] };
+        rooms.set(cid, room);
+      }
+      room.sources.push(source);
+      deliveries.set(source.id, []);
+    }
+    for (const room of rooms.values()) room.sources.sort(compareSources);
+    if (rooms.size) {
+      for (const row of this.store.db.prepare(`SELECT value FROM cc_deliveries WHERE ${status} ORDER BY rowid`).all()) {
+        const delivery = JSON.parse(String(row.value)) as Delivery;
+        deliveries.get(delivery.sourceId)?.push(delivery);
+      }
+    }
+    return { rooms: rooms.values(), deliveries };
+  }
   suppressed(cid: string, member: string): boolean { const f = this.fences.get(`${cid}:${member}`); if (f && Date.parse(f.until) <= this.clock()) this.fences.delete(`${cid}:${member}`); return this.fences.has(`${cid}:${member}`); }
   delayed(sourceId: string): boolean { return Date.parse(this.backoffs.get(sourceId)?.until ?? '') > this.clock(); }
   defer(i: CollaborationInvocation) {
@@ -50,9 +95,12 @@ export class CooperationService {
     });
   }
   queue(cid: string): QueueState {
-    const pending = new Set(this.data.rows<Delivery>('cc_deliveries').filter(d => ['pending', 'held'].includes(d.status)).map(d => d.sourceId));
     for (const member of this.data.get<Conversation>('cc_conversations', cid).memberIds) this.suppressed(cid, member);
-    const sources = this.sources(cid).filter(s => !s.withdrawnAt && (s.bindingState === 'unresolved' || pending.has(s.id)));
+    const sources = this.store.db.prepare(`SELECT s.value FROM cc_sources s
+      WHERE s.conversation_id=? AND (${unresolvedSourceSql} OR EXISTS (
+        SELECT 1 FROM cc_deliveries d WHERE d.source_id=s.id AND ${outstandingSql}
+      )) ORDER BY s.rowid`)
+      .all(cid).map(row => JSON.parse(String(row.value)) as SourceWork).filter(s => !s.withdrawnAt).sort(compareSources);
     return { revision: this.revision(cid), sources, backoffs: [...this.backoffs.values()].filter(b => this.source(b.sourceId).conversationId === cid), suppressions: [...this.fences.entries()].filter(([key]) => key.startsWith(cid + ':')).map(([, f]) => f) };
   }
   reorder(cid: string, input: Record<string, unknown>) {
@@ -72,7 +120,7 @@ export class CooperationService {
         const s = this.source(sourceId);
         if (s.revision !== input.expectedRevision || s.withdrawnAt) conflict('来源已变化或已经撤回。');
         s.withdrawnAt = now(); this.putSource(s);
-        for (const d of this.data.rows<Delivery>('cc_deliveries').filter(d => d.sourceId === s.id && ['pending', 'held'].includes(d.status))) { d.status = 'withdrawn'; d.revision++; this.saveDelivery(d); }
+        for (const d of this.sourceDeliveries(s.id).filter(d => ['pending', 'held'].includes(d.status))) { d.status = 'withdrawn'; d.revision++; this.saveDelivery(d); }
         this.changed(s.conversationId); this.port.event(s.conversationId, 'source.withdrawn', { sourceId }); return { source: s };
       }); return { ...out.result, replayed: out.replayed };
     });
@@ -124,7 +172,7 @@ export class CooperationService {
     if (!this.sameProjectAccess(i, s)) return false;
     if (this.store.visibility.primary(i.id).actionRef || s.actionRef || s.crossRef || !this.store.visibility.sameScope(i.id, s) || s.conversationId !== i.conversationId || s.bindingState !== 'bound' || s.withdrawnAt || s.taskRef || s.reviewRef || s.groupId || this.delayed(s.id) || this.suppressed(i.conversationId, i.memberId)) return false;
     if (['visibility-memory-v1', 'cross-action-v1'].includes(this.store.contract(i.id).toolPolicyVersion) && this.store.visibility.admissionReason(s)) return false;
-    const d = this.data.rows<Delivery>('cc_deliveries').find(d => d.sourceId === s.id && d.memberId === i.memberId);
+    const d = this.sourceDeliveries(s.id).find(d => d.memberId === i.memberId);
     // A project amendment marked for the next turn must not enter another prompt or tool read early.
     if (d?.continuation?.projectGuidance) return false;
     return d?.status === 'pending' && d.roomMember?.id === i.roomMember?.id && !d.handoffId && (!d.continuation || d.continuation.fallback === true);
@@ -151,8 +199,13 @@ export class CooperationService {
     });
   }
   reconcileDeliveries() {
-    for (const receipt of this.data.rows<Consumption>('cc_consumptions')) {
-      const d = this.delivery(receipt.deliveryId); if (!['pending', 'held'].includes(d.status)) continue;
+    const rows = this.store.db.prepare(`SELECT c.value AS receipt, d.value AS delivery
+      FROM cc_deliveries d JOIN cc_consumptions c ON c.delivery_id=d.id
+      WHERE d.status IN ('pending','held') ORDER BY c.rowid`).all();
+    for (const row of rows) {
+      const receipt = JSON.parse(String(row.receipt)) as Consumption;
+      const d = JSON.parse(String(row.delivery)) as Delivery;
+      if (receipt.deliveryId !== d.id || !['pending', 'held'].includes(d.status)) conflict('现存消费与投递关联不一致，不能重新派发。');
       const r = this.store.response(receipt.responseId), i = this.store.invocation(r.invocationId), s = this.source(receipt.sourceId);
       if (d.sourceId !== s.id || d.memberId !== receipt.memberId || r.memberId !== receipt.memberId || i.responseId !== r.id || r.conversationId !== s.conversationId || !r.inputSourceIds.includes(s.id) || (d.responseId && d.responseId !== r.id)) conflict('现存消费与投递关联不一致，不能重新派发。');
       d.status = 'consumed'; d.responseId = r.id; d.revision++; this.saveDelivery(d); this.changed(s.conversationId); this.port.event(s.conversationId, 'delivery.reconciled', { deliveryId: d.id, responseId: r.id });
@@ -369,11 +422,11 @@ export class CooperationService {
   }
   handoffs(cid?: string) { return this.data.rows<InputHandoff>('cc_input_handoffs', cid); }
   exposures(cid?: string) { return this.data.rows<InputExposure>('cc_input_exposures', cid); }
-  detail(cid: string) { return { queue: this.queue(cid), groups: this.groups(cid), inputExposures: this.exposures(cid), inputHandoffs: this.handoffs(cid) }; }
+  detail(cid: string, mode: 'full' | 'chat' = 'full') { return { queue: this.queue(cid), groups: this.groups(cid), inputExposures: mode === 'full' ? this.exposures(cid) : undefined, inputHandoffs: this.handoffs(cid) }; }
   bindContinuation(s: SourceWork, deliveryMode?: 'next_turn' | 'continue_current') {
     if (s.responsibilityGuard) return;
     if ((deliveryMode === 'next_turn' && !s.projectWork) || s.excerptRefs?.length || s.requestedTargets.length !== 1) return;
-    for (const d of this.data.rows<Delivery>('cc_deliveries').filter(d => d.sourceId === s.id)) {
+    for (const d of this.sourceDeliveries(s.id)) {
       const i = this.store.invocations(s.conversationId).find(i => i.memberId === d.memberId && ['prepared', 'running'].includes(i.status));
       if (!i || i.roomMember?.id !== d.roomMember?.id || !this.sameProjectAccess(i, s) || !this.store.visibility.sameScope(i.id, s) || !['cooperation-v2', 'visibility-memory-v1', 'cross-action-v1'].includes(this.store.contract(i.id).toolPolicyVersion ?? '')) continue;
       d.continuation = { invocationId: i.id, responseId: i.responseId, cancelRevision: i.cancelRevision ?? 0, ...(s.projectWork && {projectGuidance:true}), ...((deliveryMode === 'next_turn' || i.member.carrier !== 'codex-app-server') ? { fallback: true, reason: '保留下一轮投递。' } : {}) };
@@ -390,11 +443,12 @@ export class CooperationService {
   }
   prepareAppend(ready: Set<string>): InputHandoff | undefined {
     return this.port.tx(() => {
-      for (const c of this.store.list()) {
+      const { rooms, deliveries } = this.schedulingQueues('append');
+      for (const { conversation: c, sources } of rooms) {
         const held = new Set<string>();
-        for (const s of this.sources(c.id)) {
-          if (s.withdrawnAt) continue; if (s.bindingState === 'unresolved') break;
-          const pending = this.data.rows<Delivery>('cc_deliveries').filter(d => d.sourceId === s.id && d.status === 'pending');
+        for (const s of sources) {
+          if (s.bindingState === 'unresolved') break;
+          const pending = deliveries.get(s.id)!;
           for (const d of pending) {
             const ref = d.continuation; if (!ref || ref.fallback || held.has(d.memberId) || this.suppressed(c.id, d.memberId) || this.delayed(s.id)) continue;
             const i = this.store.invocation(ref.invocationId);

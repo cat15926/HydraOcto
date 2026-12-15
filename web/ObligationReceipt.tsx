@@ -18,7 +18,7 @@ import {canRestoreObligationFocus} from './obligation-focus';
 
 const labels:Record<Obligation['state'],string> = {open:'处理中',delegated:'等待同伴回报',waiting:'等待外部结果',
   delivery_pending:'正在交付',awaiting_acceptance:'等你验收',delivered:'已交付',blocked:'需要处理',cancelled:'已取消'};
-type Props = {progress?:ReadonlyMap<string,ReplyProgress>; drafts?:ObligationDraftStore; onMessage?:(id:string)=>void;
+type Props = {progress?:Pick<ReadonlyMap<string,ReplyProgress>, 'get'>; drafts?:ObligationDraftStore; onMessage?:(id:string)=>void;
   onSupplement?:(target:ObligationSupplementTarget,origin:HTMLButtonElement)=>void; supplementDisabled?:boolean;
   item:OperatorObligation; rows:OperatorObligation[]; detail:ConversationDetail; members:Member[]; command:WorkbenchCommand; refresh:()=>Promise<void>};
 const briefWaitText=(value:string,limit=80)=>{const chars=Array.from(value);return chars.length>limit?chars.slice(0,limit).join('')+'…':value;};

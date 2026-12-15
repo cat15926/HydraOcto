@@ -51,13 +51,13 @@ export class CollaborationEngine {
     try {
       this.pulls.tick();
       this.store.cross.sweep(); this.store.actions.reconcile();
-      for (const item of this.store.invocations().filter(i => i.status === 'cancel_requested')) this.executions.get(item.id)?.controller.abort(new Error('Persisted cancellation'));
+      for (const item of this.store.unfinishedInvocations('cancel_requested')) this.executions.get(item.id)?.controller.abort(new Error('Persisted cancellation'));
       this.store.artifacts.processJobs(); this.store.interactions.sweep(); this.store.cooperation.groupTick();
       const handoff = this.store.cooperation.prepareAppend(new Set(this.appenders.keys()));
       if (handoff) this.append(handoff);
       // Recover the durable human stop intent even if HTTP disconnected before aborting the adapter.
       for (const id of this.store.tasks.pendingStops()) this.cancel(id);
-      for (const invocation of this.store.invocations().filter(i => i.status === 'prepared' && !i.dispatchStarted && !i.blockedReason)) this.launch(invocation);
+      for (const invocation of this.store.unfinishedInvocations('prepared')) if (!invocation.dispatchStarted && !invocation.blockedReason) this.launch(invocation);
       // A scan admits one source group. Independent groups may run simultaneously.
       for (let count = 0; count < 100 && this.executions.size < 64; count++) {
         const admitted = this.store.admitNext(); if (!admitted) break;
@@ -375,6 +375,6 @@ export class CollaborationEngine {
     await Promise.race([Promise.allSettled([...this.executions.values()].map(e => e.done)), new Promise<void>(resolve => { timer = setTimeout(resolve, 5000); })]);
     if (timer) clearTimeout(timer);
     // A non-cooperative adapter is quarantined, never assumed stopped.
-    for (const i of this.store.invocations()) if (['running', 'cancel_requested'].includes(i.status) || (i.status === 'prepared' && i.executionClose)) { try { this.store.finish(i.id, 'interrupted', '服务停止，承载退出状态未知；不会自动重发。'); } catch { /* Preserve for recovery. */ } }
+    for (const i of this.store.unfinishedInvocations()) if (['running', 'cancel_requested'].includes(i.status) || (i.status === 'prepared' && i.executionClose)) { try { this.store.finish(i.id, 'interrupted', '服务停止，承载退出状态未知；不会自动重发。'); } catch { /* Preserve for recovery. */ } }
   }
 }

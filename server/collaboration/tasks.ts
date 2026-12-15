@@ -378,7 +378,6 @@ export class OrdinaryTaskService {
   }
   projection(conversationId: string, at = Date.now()): ResponsibilityItem[] {
     const invocations = this.rows<CollaborationInvocation>('cc_invocations', 'WHERE conversation_id=?', [conversationId]);
-    const evidence = this.rows<{ invocationId: string; createdAt: string }>('cc_evidence');
     const result: ResponsibilityItem[] = this.list(conversationId).map(t => {
       const i = invocations.find(i => i.id === t.executionRef?.invocationId), last = invocations.find(i => i.id === t.lastExecutionRef?.invocationId);
       const base = { key: `task:${t.id}`, kind: 'task' as const, taskId: t.id, ownerMemberId: t.ownerMemberId, memberId: i?.memberId ?? t.ownerMemberId ?? undefined, invocationId: i?.id };
@@ -386,8 +385,9 @@ export class OrdinaryTaskService {
       if (t.delegationId) return { ...base, state: 'waiting', reason: '主负责人保留；准确执行位置见专用责任 ' + t.delegationId };
       if (t.pendingHandoffId) return { ...base, state: 'waiting', reason: '等待原任务执行的准确终态和退出证据，负责人尚未改变。' };
       if (i) {
-        const latest = evidence.filter(e => e.invocationId === i.id).at(-1)?.createdAt ?? i.startedAt ?? i.createdAt;
         if (terminal.has(i.status)) return { ...base, state: 'attention', reason: '执行已终止呈现，但退出证据未齐，禁止重复启动。', diagnostic: 'dead' };
+        const latest = this.rows<{ createdAt: string }>('cc_evidence', 'WHERE invocation_id=? ORDER BY rowid DESC LIMIT 1', [i.id])[0]?.createdAt
+          ?? i.startedAt ?? i.createdAt;
         return { ...base, state: 'active', reason: at - Date.parse(latest) > 300_000 ? '超过 5 分钟未观察到进展；仅提示，不判定退出。' : '准确任务执行进行中。', ...(at - Date.parse(latest) > 300_000 ? { diagnostic: 'zombie' as const } : {}) };
       }
       if (t.status === 'blocked') return { ...base, state: 'waiting', reason: t.statusReason || '任务明确等待条件，尚无自动唤醒。' };

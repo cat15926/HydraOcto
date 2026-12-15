@@ -198,3 +198,16 @@
   .cc-reply-process summary,.cc-request-content summary {padding-block:.5rem}
   .cc-shell .cc-live-summary>button {min-height:32px}
 }
+
+.cc-load-earlier {
+  align-self:center; display:block; margin:0 auto 12px; padding:8px 16px;
+  border:1px solid #d5dfdb; border-radius:18px; color:#305d54;
+  background:#fff; font:inherit; font-size:13px; cursor:pointer;
+}
+.cc-load-earlier:hover {background:#eff7f3}
+.cc-load-earlier:focus-visible {outline:2px solid #317164;outline-offset:3px}
+.cc-load-earlier[aria-busy=true] {cursor:progress}
+
+/* Offscreen space belongs to the message list, never to the scroll anchor. */
+.cc-message-spacer { overflow-anchor: none; pointer-events: none; }
+.cc-message-spacer + .cc-message { border-top: 1px solid #eff1ea; }

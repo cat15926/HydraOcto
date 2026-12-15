@@ -16,9 +16,12 @@ function memberAccess(data: CollaborationBootstrap, id: string, preview?: Projec
   const accountId = member.accountBinding === 'follow' ? data.defaults?.find(d => d.carrier === member.carrier)?.accountId : member.accountId;
   const account = data.accounts.find(a => a.id === accountId && !a.deletedAt && a.configured);
   const runtime = data.runtimes.find(r => r.carrier === member.carrier);
+  const status = data.runtimesPending ? '正在检测本机运行时，完成后会自动更新。'
+    : !runtime ? '暂时无法确认运行时状态，请在「成员与运行时」的「账户与登录」中重新检测。' : undefined;
   const capability = preview ?? (account && runtime?.nativeProject?.[account.auth]);
   const reason = capability?.reason || '运行时或账户尚未通过本机验证';
   if (account?.auth !== 'cli' || !['codex-app-server', 'claude-cli'].includes(member.carrier)) {
+    if (!preview && account && status) return { id, available: false, reason: status };
     return { id, available: !!capability?.available, reason: capability?.available ? (preview ? '可在项目内工作' : '运行时支持，执行前核对授权') : reason };
   }
   const codex = member.carrier === 'codex-app-server';
@@ -33,6 +36,7 @@ function memberAccess(data: CollaborationBootstrap, id: string, preview?: Projec
     }
     return {id,identity,available:preview?.available??true,reason:preview && !preview.available ? reason : '专用账户已认证，执行前核对项目环境。',accountId:account.id};
   }
+  if (status) return { id, identity, available: false, reason: status };
   if (runtime?.loginRequired) {
     return { id, identity, available: false, reason: '请先在本机终端登录。', login: codex ? 'codex login' : 'claude auth login', accountId: account.id };
   }
@@ -64,6 +68,7 @@ export function ProjectFolder({ detail, data, command, refresh, visible, intent,
   const reviewButton = useRef<HTMLButtonElement>(null);
   const permissionButton = useRef<HTMLButtonElement>(null);
   const editingReview = useRef(false);
+  const awaitingLogin = useRef(false);
   const previewHeading = useRef<HTMLElement>(null);
   const nextFocus = useRef<'choose' | 'confirm' | 'reader' | 'filePermission' | null>(null);
   const selected = preview && 'path' in preview.value ? preview.value : undefined;
@@ -98,6 +103,14 @@ export function ProjectFolder({ detail, data, command, refresh, visible, intent,
     }
     if (target === reviewButton.current || !visible) editingReview.current = false;
   }, [visible, busy, preview, error, notice, revoking, intent?.id]);
+  // The login response precedes deferred runtime detection. Only move from
+  // the preview heading if the user is still there when checking completes.
+  useLayoutEffect(() => {
+    if (!awaitingLogin.current || busy || data.runtimesPending) return;
+    awaitingLogin.current = false;
+    if (visible && preview && document.activeElement === previewHeading.current && !confirmButton.current?.disabled)
+      confirmButton.current?.focus({ preventScroll: true });
+  }, [visible, busy, preview, data.runtimesPending]);
   useEffect(() => {
     if (!preview) return;
     const expire = () => { setPreview(undefined); setNotice('授权预览已失效，请重新核对文件夹。'); };
@@ -182,7 +195,7 @@ export function ProjectFolder({ detail, data, command, refresh, visible, intent,
       await command('/api/accounts/' + encodeURIComponent(accountId) + '/probe', {}, controller.signal);
       if (controller.signal.aborted) return;
       await refresh();
-      if (!controller.signal.aborted) { setNotice('已重新检查本机账户。'); nextFocus.current = 'confirm'; }
+      if (!controller.signal.aborted) { awaitingLogin.current = true; setNotice('已重新检查本机账户。'); nextFocus.current = 'confirm'; }
     } catch (e) {
       if (!controller.signal.aborted) { setError((e as Error).message); nextFocus.current = 'confirm'; }
     } finally { if (pending.current === controller) { pending.current = undefined; setBusy(undefined); } }
@@ -233,6 +246,7 @@ export function ProjectFolder({ detail, data, command, refresh, visible, intent,
         <small>等待确认 · {c.title}</small><strong>{basename(selected.path)}</strong><code>{selected.path}</code>
         <p>{working ? readyNames
           ? `确认后，${readyNames} 可在这个文件夹中修改原文件、运行项目命令。`
+          : data.runtimesPending ? '正在核对成员的运行时状态。工作授权可以单独保存，执行前仍会检查权限。'
           : '当前成员仅可读取文件。工作授权可以单独保存，成员的运行时与账户通过执行检查后才可修改项目。'
           : '仅此会话可读取该目录。确认前仍使用当前工作区。'}</p>
         {working && membersList(previewRows)}

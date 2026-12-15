@@ -223,7 +223,7 @@ export class FactorService {
   }
   recordEvidence(i: CollaborationInvocation, e: AcceptanceEvidence) {
     if (e.kind !== 'tool' || !i.roomMember || !this.enabled(i.conversationId)) return;
-    const cid = i.conversationId, contract = this.store.contract(i.id);
+    const cid = i.conversationId, contract = this.store.contractMetadata(i.id);
     if(contract.primarySourceId && this.store.artifacts.get<SourceWork>('cc_sources',contract.primarySourceId).crossRef) return;
     const origin = this.reference(cid,'source',contract.primarySourceId);
     if (!origin) return;

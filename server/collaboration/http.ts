@@ -1,3 +1,5 @@
+import { readChatChanges } from './chat-changes.js';
+import { populateChat } from './chat-read.js';
 import { MAX_ROOM_MEMBERS } from '../../shared/room-limits.js';
 import type { ProjectBrowser } from './project-browser.js';
 import { imageUploadJsonLimit } from './attachment-data.js';
@@ -89,15 +91,41 @@ export function collaborationHttp(deps: HttpDependencies) {
   const history = new HistoryImport(deps.store,deps.runtime,deps.dataDir);
   let picker: AbortController | undefined;
   const streams = new Map<ServerResponse, ReturnType<typeof setInterval>>();
-  let probeCache: { at: number; promise: ReturnType<CollaborationRuntime['probe']> } | undefined;
-  const probe = () => {
-    if (!probeCache || Date.now() - probeCache.at > 15_000) probeCache = { at: Date.now(), promise: deps.runtime.probe().catch(() => carriers.map(carrier => ({ carrier, installed: false, available: false, append: false as const, authentication: carrier.endsWith('-api') || carrier === 'hermes-agent' ? 'api' as const : 'cli' as const, verified: 'unverified' as const, reason: '运行时检查暂不可用；请稍后刷新。' }))) };
-    return probeCache.promise;
-  };
-  const publicAccount = (account: CollaborationAccount, runtimes: Awaited<ReturnType<CollaborationRuntime['probe']>> = []) => ({ ...account,
+  type ProbeResult = { runtimes: CollaborationBootstrap['runtimes']; failed?: boolean };
+  type ProbeState = { revision: number; completed?: number; last?: ProbeResult; pending?: Promise<ProbeResult> };
+  let probeCache: ProbeState | undefined;
+  function probeState() {
+    const revision = deps.store.configurationRevision();
+    if (!probeCache || probeCache.revision !== revision) probeCache = { revision };
+    return probeCache;
+  }
+  const fresh = (state: ProbeState) => state.completed !== undefined && Date.now() - state.completed < 15_000;
+  function probe(force = false): Promise<ProbeResult> {
+    const state = probeState();
+    if (state.pending) return state.pending;
+    if (!force && fresh(state) && state.last) return Promise.resolve(state.last);
+    // Resolve into the original generation. A late probe cannot repopulate a replacement cache.
+    state.pending = Promise.resolve().then(() => deps.runtime.probe())
+      .then((runtimes): ProbeResult => ({ runtimes }))
+      .catch((): ProbeResult => ({ failed: true, runtimes: carriers.map(carrier => ({
+        carrier, installed: false, available: false, append: false,
+        authentication: carrier.endsWith('-api') || carrier === 'hermes-agent' ? 'api' : 'cli',
+        verified: 'unverified', reason: '运行时检查暂不可用；请稍后刷新。'
+      })) }))
+      .then(result => {
+        state.last = result;
+        state.completed = Date.now();
+        state.pending = undefined;
+        return result;
+      });
+    return state.pending;
+  }
+  const publicAccount = (account: CollaborationAccount) => ({ ...account,
     ...(account.codexHome === 'project' ? (deps.runtime.projectLoginGuidance?.() ?? projectLoginGuidance()) : {}),
     configured: account.auth === 'api' ? Boolean(account.apiKeyEnv && process.env[account.apiKeyEnv]?.trim()) : true,
   });
+  const syncStamp = () => ({ csrfToken: deps.csrfToken, eventCursor: deps.store.cursor(),
+    configurationRevision: deps.store.configurationRevision(), observationsRevision: deps.store.workbench.observationsRevision });
   return {
     close() { detachPreviews(); const stopping=previews.close(); picker?.abort(); for (const [stream, timer] of streams) { clearInterval(timer); stream.end(); } streams.clear(); return stopping; },
     async handle(request: IncomingMessage, response: ServerResponse, url: URL): Promise<boolean> {
@@ -122,11 +150,21 @@ export function collaborationHttp(deps: HttpDependencies) {
         json(response,200,previews.state(previewRoute[1]!)); return true;
       }
       if (request.method === 'GET' && path === '/api/collaboration/bootstrap') {
-        const runtimes = await probe();
-        const body: CollaborationBootstrap = { responsibilityGuard: store.options.atomicFollowup === true, version: '0.35.0-adaptive-progress', workspace: deps.workspace, mcpReaders:store.options.mcpReaders?.catalog(), csrfToken: deps.csrfToken, members: store.members(), defaults: store.workbench.defaults(), accountObservations: store.workbench.observations(), configurationRevision: store.configurationRevision(), accounts: store.accounts().filter(a => !a.deletedAt).map(a => publicAccount(a, runtimes)), conversations: store.list(), runtimes, eventCursor: store.cursor() };
+        const defer = url.searchParams.get('deferRuntimes') === '1';
+        const state = probeState();
+        const pending = defer && (!fresh(state) || !!state.pending || !!state.last?.failed);
+        const runtimes = defer ? state.last?.runtimes ?? [] : (await probe()).runtimes;
+        const body: CollaborationBootstrap = { ...(pending && {runtimesPending:true}), observationsRevision: store.workbench.observationsRevision, responsibilityGuard: store.options.atomicFollowup === true, version: '0.37.0-conversation-p2', workspace: deps.workspace, mcpReaders:store.options.mcpReaders?.catalog(), csrfToken: deps.csrfToken, members: store.members(), defaults: store.workbench.defaults(), accountObservations: store.workbench.observations(), configurationRevision: store.configurationRevision(), accounts: store.accounts().filter(a => !a.deletedAt).map(publicAccount), conversations: store.list(), runtimes, eventCursor: store.cursor() };
         json(response, 200, body); return true;
       }
-      if (request.method === 'GET' && path === '/api/collaboration/runtimes') { json(response, 200, { runtimes: await probe() }); return true; }
+      if (request.method === 'GET' && path === '/api/collaboration/runtimes') {
+        json(response, 200, await probe(url.searchParams.get('refresh') === '1')); return true;
+      }
+      if (request.method === 'GET' && path === '/api/collaboration/sync') {
+        readProjection(url, []);
+        json(response, 200, syncStamp());
+        return true;
+      }
       if (request.method === 'GET' && path === '/api/conversations') { json(response, 200, { conversations: store.list() }); return true; }
       if (request.method === 'GET' && path === '/api/collaboration/memory-library') {
         if ([...url.searchParams.keys()].length) throw new AppError(400, '记忆库管理仅供本地用户使用，不接受成员视角参数。');
@@ -153,17 +191,35 @@ export function collaborationHttp(deps: HttpDependencies) {
         }
         return true;
       }
-      const conversation = /^\/api\/conversations\/([^/]+)$/.exec(path);
+      const changes = /^\/api\/conversations\/([^/]+)\/chat\/changes$/.exec(path);
+      if (request.method === 'GET' && changes) {
+        readProjection(url, ['after', 'active']);
+        const raw = url.searchParams.get('after');
+        if (raw === null || !/^(0|[1-9]\d*)$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+          throw new AppError(400, '进展游标无效。');
+        }
+        const update = readChatChanges(store, changes[1]!, Number(raw), url.searchParams.get('active') ?? '');
+        json(response, 200, { ...update, stamp: syncStamp() });
+        return true;
+      }
+      const conversation = /^\/api\/conversations\/([^/]+)(\/chat)?$/.exec(path);
       if (request.method === 'GET' && conversation) {
-        const cid = conversation[1]!, viewer = readProjection(url, ['viewer']);
+        const cid = conversation[1]!, chat = !!conversation[2];
+        const viewer = readProjection(url, chat ? ['from','anchor'] : ['viewer']);
         if (viewer) json(response, 200, store.visibility.view(cid, viewer));
         else {
-          const detail = store.detail(cid);
+          const detail = store.detail(cid, chat ? 'chat' : 'full');
           detail.ownerMaterials = store.factors.ownerMaterials(cid);
           detail.obligations = store.obligations.operatorList(cid);
           detail.responsibilityActions = store.responsibilityActions.operatorList(cid);
           detail.opinionRounds = store.obligations.opinions.list(cid);
           detail.versionPackages = store.versionPackages.list(cid);
+          if (chat) {
+            const raw = url.searchParams.get('from');
+            if (raw !== null && (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw)))) throw new AppError(400, '消息游标无效。');
+            populateChat(store, detail, raw === null ? undefined : Number(raw),
+              url.searchParams.has('anchor') ? id(url.searchParams.get('anchor')) : undefined);
+          }
           detail.messages = detail.messages.filter(m => !m.deletedAt).map(m => store.visibility.projectedMessage(m));
           json(response, 200, detail);
         }
@@ -512,7 +568,7 @@ export function collaborationHttp(deps: HttpDependencies) {
           json(response, 200, { conversation: store.updateConversation(settings[1]!, { memberIds: memberIds(body.memberIds,MAX_ROOM_MEMBERS), defaultMemberId: id(body.defaultMemberId), ...(body.preferredMemberIds !== undefined ? { preferredMemberIds: Array.isArray(body.preferredMemberIds) && !body.preferredMemberIds.length ? [] : memberIds(body.preferredMemberIds) } : {}), ...(body.routingMode !== undefined ? { routingMode: body.routingMode as 'normal' | 'concierge' } : {}) }) }); return true;
         }
         if (path === '/api/members') { const member = store.workbench.saveMember(memberInput(body), body.expectedRevision, body.requestId).result; engine.kick(); json(response, 200, { member }); return true; }
-        if (path === '/api/accounts') { const account = store.workbench.saveAccount(accountInput(body), body.expectedRevision, body.requestId).result; probeCache = undefined; json(response, 200, { account: publicAccount(account, await probe()) }); return true; }
+        if (path === '/api/accounts') { const account = store.workbench.saveAccount(accountInput(body), body.expectedRevision, body.requestId).result; json(response, 200, { account: publicAccount(account) }); return true; }
         const cancel = /^\/api\/invocations\/([^/]+)\/cancel$/.exec(path);
         if (cancel) { engine.cancel(cancel[1]!); json(response, 200, { ok: true }); return true; }
       }

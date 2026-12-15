@@ -236,7 +236,14 @@ export interface ProjectFileExport {
   state: 'pending' | 'ready' | 'writing' | 'written' | 'declined' | 'expired' | 'cancelled' | 'failed' | 'unknown';
   reason?: string;
 }
+/** Owner-only incremental display data. A reset always requires a new chat snapshot. */
+export type ChatChanges = { reset: true } | {
+  reset: false; conversationId: string; after: number; eventCursor: number;
+  invocations: CollaborationInvocation[]; evidence: AcceptanceEvidence[];
+};
 export interface ConversationDetail {
+  /** Local chat window. Absent for complete audit reads. */
+  chatPage?: { from:number; nextFrom?:number; unread:number; eventCursor:number };
   workspaceChangeBlock?: import('./project-preview.js').WorkspaceChangeBlock;
   ownerMaterials?: import('./factors.js').OwnerRoomMaterial[];
   opinionRounds?: import('./opinions.js').OpinionRound[];
@@ -533,6 +540,8 @@ export interface RuntimeCapability {
   nativeProject?: Record<'api' | 'cli', { available: boolean; reason: string }>;
 }
 export interface CollaborationBootstrap {
+  runtimesPending?: boolean;
+  observationsRevision?: number;
   responsibilityGuard?: boolean;
   mcpReaders?: McpReaderGrant[];
   version: string; workspace: string; csrfToken: string; members: Member[];
